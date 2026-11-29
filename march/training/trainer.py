@@ -34,16 +34,25 @@ class RecordDataset(Dataset):
         return loadSample(record.get("cachePath") or record["sourcePath"])
 
 
-def singleSample(samples):
-    if len(samples) != 1:
-        raise ValueError("The graph training loader expects exactly one material per microbatch")
-    return samples[0]
-
-
-def makeLoader(records, config):
-    return DataLoader(RecordDataset(records), batch_size=1, shuffle=False,
-                      num_workers=int(config.get("numWorkers", 0)), collate_fn=singleSample,
+def makeLoader(records, config, batchSize=1):
+    return DataLoader(RecordDataset(records), batch_size=batchSize, shuffle=False,
+                      num_workers=int(config.get("numWorkers", 0)), collate_fn=list,
                       generator=torch.Generator().manual_seed(0))
+
+
+def mergeModelInputs(inputs):
+    """Form a disconnected graph, preserving edge order for per-material losses."""
+    if len(inputs) == 1:
+        return inputs[0]
+    edgeIndices = []
+    nodeOffset = 0
+    for item in inputs:
+        edgeIndices.append(item["edgeIndex"] + nodeOffset)
+        nodeOffset += len(item["atomicNumbers"])
+    merged = {key: torch.cat([item[key] for item in inputs])
+              for key in inputs[0] if key != "edgeIndex"}
+    merged["edgeIndex"] = torch.cat(edgeIndices, dim=1)
+    return merged
 
 
 def readJson(path):
@@ -58,7 +67,7 @@ def evaluate(model, records, codec, statistics, lossFunction, config, context):
     count = 0
     # TraceGrad computes feature derivatives even in eval: no global no_grad/inference_mode.
     with torch.enable_grad():
-        for sample in makeLoader(localRecords, config["training"]):
+        for (sample,) in makeLoader(localRecords, config["training"]):
             modelInput, target = prepareSample(sample, codec, statistics,
                 seed=int(config["data"]["validationMaskSeed"]), epoch=0,
                 maskRatio=float(config["data"]["maskRatio"]))
@@ -80,8 +89,9 @@ def trainRun(config, resumePath=None):
     success = False
     started = time.monotonic()
     try:
-        if int(config["training"].get("perDeviceBatchSize", 1)) != 1:
-            raise ValueError("Use perDeviceBatchSize=1 and gradientAccumulation for variable-size crystal graphs")
+        batchSize = config["training"].get("perDeviceBatchSize", 1)
+        if type(batchSize) is not int or batchSize < 1:
+            raise ValueError("perDeviceBatchSize must be a positive integer")
         if config["training"].get("precision", "float32") != "float32":
             raise ValueError("Initial SOC/TraceGrad training is validated in float32 only")
         setSeed(int(config["seed"]))
@@ -162,25 +172,33 @@ def trainRun(config, resumePath=None):
             optimizer.zero_grad(set_to_none=True)
             windowSums = {"loss": 0.0, "actualMaskRatio": 0.0, "rawMae": 0.0}
             windowCount = 0
-            for localIndex, sample in enumerate(makeLoader(records, config["training"])):
-                position = offset + localIndex
-                windowStart = (localIndex // accumulation) * accumulation
-                windowSize = min(accumulation, len(records) - windowStart)
-                updateNow = (localIndex - windowStart + 1) == windowSize
+            consumed = 0
+            for samples in makeLoader(records, config["training"], batchSize):
+                if windowCount == 0:
+                    windowSize = min(batchSize * accumulation, len(records) - consumed)
+                batchCount = len(samples)
+                consumed += batchCount
+                windowCount += batchCount
+                updateNow = windowCount == windowSize
                 sync = contextlib.nullcontext() if updateNow or context["worldSize"] == 1 else model.no_sync()
                 with sync:
-                    modelInput, target = prepareSample(sample, codec, statistics,
+                    inputs, targets = zip(*(prepareSample(sample, codec, statistics,
                         seed=int(config["seed"]), epoch=epoch, maskRatio=float(config["data"]["maskRatio"]))
-                    prediction = model(modelInput)["qPrediction"]
-                    loss = lossFunction(prediction, target)
+                        for sample in samples))
+                    modelInput = mergeModelInputs(inputs)
+                    edgeCounts = [len(item["hiddenMask"]) for item in inputs]
+                    del inputs
+                    predictions = model(modelInput)["qPrediction"].split(edgeCounts)
+                    loss = lossFunction(predictions, targets)
                     if not torch.isfinite(loss):
-                        raise FloatingPointError(f"Nonfinite training loss: {sample['materialId']}")
-                    (loss / windowSize).backward()
-                windowSums["rawMae"] += lossFunction.metrics(prediction.detach(), target)["rawMae"]
-                windowSums["loss"] += float(loss.detach())
-                windowSums["actualMaskRatio"] += float(modelInput["hiddenMask"].float().mean())
-                windowCount += 1
-                del loss, prediction, modelInput, target
+                        raise FloatingPointError(f"Nonfinite training loss: {[s['materialId'] for s in samples]}")
+                    (loss * (batchCount / windowSize)).backward()
+                for predicted, target in zip(predictions, targets):
+                    materialMetrics = lossFunction.metrics(predicted.detach(), target)
+                    windowSums["rawMae"] += materialMetrics["rawMae"]
+                    windowSums["actualMaskRatio"] += materialMetrics["actualMaskRatio"]
+                windowSums["loss"] += float(loss.detach()) * batchCount
+                del loss, predictions, modelInput, targets, predicted, target
                 if not updateNow:
                     continue
                 clip = config["training"].get("clipGradientNorm")
@@ -189,7 +207,7 @@ def trainRun(config, resumePath=None):
                     float(clip) if clip is not None else math.inf, error_if_nonfinite=True)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
-                progress.update(epoch=epoch, nextSampleOffset=position + 1,
+                progress.update(epoch=epoch, nextSampleOffset=offset + consumed,
                                 globalStep=int(progress["globalStep"]) + 1)
                 metrics, materialCount = reduceMetrics(windowSums, windowCount, context)
                 logger.log({**{f"train/{key}": value for key, value in metrics.items()},

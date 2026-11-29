@@ -142,3 +142,32 @@ def testOrbitalSupportAndMaskMetadataAreEvenScalars():
         for (_, irrep), region in zip(hidden, hidden.slices()):
             if irrep != o3.Irrep("0e"):
                 torch.testing.assert_close(original[:, region], alternative[:, region], atol=0, rtol=0)
+
+def testDisconnectedCrystalBatch(smokeModel):
+    from march.training.trainer import mergeModelInputs
+    from march.losses.reconstructionLoss import ReconstructionLoss
+    from testLoss import makeTarget
+
+    torch.manual_seed(19)
+    first = makeInput()
+    second = {key: (value[:, :1] if key == "edgeIndex" else value[:1])
+              for key, value in makeInput().items()}
+    codec = SocCodec()
+    objective = ReconstructionLoss(codec)
+    targets = [makeTarget(codec, edges=count) for count in (4, 1)]
+    targets[0]["reverseIndex"] = torch.tensor([0, 1, 3, 2])
+    targets[1]["reverseIndex"] = torch.tensor([0])
+    parameters = [param for param in smokeModel.parameters() if param.requires_grad]
+    individual = [smokeModel(item)["qPrediction"] for item in (first, second)]
+    referenceLoss = objective(individual, targets)
+    referenceGrad = torch.autograd.grad(referenceLoss, parameters, allow_unused=True)
+    joint = smokeModel(mergeModelInputs([first, second]))["qPrediction"]
+    torch.testing.assert_close(joint, torch.cat(individual), atol=1e-4, rtol=1e-4)
+    jointLoss = objective(joint.split([4, 1]), targets)
+    torch.testing.assert_close(jointLoss, referenceLoss)
+    jointGrad = torch.autograd.grad(jointLoss, parameters, allow_unused=True)
+    for combined, separate in zip(jointGrad, referenceGrad):
+        torch.testing.assert_close(combined, separate, atol=1e-5, rtol=1e-4)
+    changed = dict(second, qS=-second["qS"])
+    perturbed = smokeModel(mergeModelInputs([first, changed]))["qPrediction"]
+    torch.testing.assert_close(perturbed[:4], joint[:4])

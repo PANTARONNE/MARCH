@@ -1,8 +1,13 @@
 # Copy and adapt these paths for your Linux server.
 extends: pretrain.yaml
-outputDir: runs/pretrain
+outputDir: runs/pretrain_30
 data:
   sourceRoot: /mnt/hamData/Materials_HAM_SOC_DATABASE
-  cacheRoot: /srv/work/cache/wzy/HAM_SOC_DATABASE/maskRatio_30
-  manifestPath: runs/dataPreparation_30/manifest.json
-  statisticsPath: runs/dataPreparation_30/statistics.json
+  cacheRoot: /srv/work/cache/wzy/HAM_SOC_DATABASE/pretrain
+  manifestPath: runs/dataPreparation/manifest.json
+  statisticsPath: runs/dataPreparation/statistics.json
+logging:
+  mode: offline
+training:
+  perDeviceBatchSize: 3
+  gradientAccumulation: 2
