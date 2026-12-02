@@ -11,3 +11,4 @@ logging:
 training:
   perDeviceBatchSize: 3
   gradientAccumulation: 2
+  ncclTimeoutMinutes: 60

@@ -1,5 +1,6 @@
 """Small torchrun-compatible distributed boundary."""
 from __future__ import annotations
+from datetime import timedelta
 import os
 import random
 import numpy as np
@@ -23,7 +24,13 @@ def initializeDistributed(config):
         raise ValueError("training.device must be cuda or cpu")
     if worldSize > 1:
         backend = config.get("distributedBackend", "nccl") if device.type == "cuda" else "gloo"
-        distributed.init_process_group(backend=backend)
+        timeout = None
+        timeoutMinutes = config.get("ncclTimeoutMinutes")
+        if backend == "nccl" and timeoutMinutes is not None:
+            if type(timeoutMinutes) is not int or timeoutMinutes < 1:
+                raise ValueError("training.ncclTimeoutMinutes must be a positive integer")
+            timeout = timedelta(minutes=timeoutMinutes)
+        distributed.init_process_group(backend=backend, timeout=timeout)
     return {"rank": rank, "worldSize": worldSize, "localRank": localRank, "device": device}
 
 

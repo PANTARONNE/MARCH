@@ -118,9 +118,11 @@ def trainRun(config, resumePath=None):
             for candidate in (previousConfig, currentConfig):
                 for key in ("outputDir", "runName", "logging"):
                     candidate.pop(key, None)
-                candidate["training"].pop("maxOptimizerSteps", None)
+                for key in ("maxOptimizerSteps", "ncclTimeoutMinutes"):
+                    candidate["training"].pop(key, None)
             if previousConfig != currentConfig:
-                raise ValueError("Exact resume permits only output/logging/maxOptimizerSteps changes; training semantics differ")
+                raise ValueError("Exact resume permits only output/logging/maxOptimizerSteps/ncclTimeoutMinutes changes; "
+                                 "training semantics differ")
             if checkpoint["statistics"] != statistics or checkpoint["manifest"] != manifest:
                 raise ValueError("Resume data split/statistics mismatch")
             if checkpoint["worldSize"] != context["worldSize"]:
