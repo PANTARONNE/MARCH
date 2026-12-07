@@ -17,7 +17,8 @@ from march.losses.reconstructionLoss import ReconstructionLoss
 from march.optim.optimizerFactory import createOptimizer
 from march.optim.schedulerFactory import createScheduler
 from march.logging.experimentLogger import ExperimentLogger
-from march.training.configuration import saveConfig
+from march.training.batching import batchLimits, checkSizes, dynamicPlan, fixedPlan, sizeIndex
+from march.training.configuration import configDigest, saveConfig
 from march.training.distributed import initializeDistributed, setSeed, unwrapModel, reduceMetrics, finishDistributed
 from march.training.checkpoints import readCheckpoint, saveCheckpoint, restoreRandomState
 
@@ -34,8 +35,9 @@ class RecordDataset(Dataset):
         return loadSample(record.get("cachePath") or record["sourcePath"])
 
 
-def makeLoader(records, config, batchSize=1):
-    return DataLoader(RecordDataset(records), batch_size=batchSize, shuffle=False,
+def makeLoader(records, config, batchSize=1, *, batches=None):
+    batching = {"batch_size": batchSize} if batches is None else {"batch_sampler": batches}
+    return DataLoader(RecordDataset(records), **batching,
                       num_workers=int(config.get("numWorkers", 0)), collate_fn=list,
                       generator=torch.Generator().manual_seed(0))
 
@@ -59,31 +61,106 @@ def readJson(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def evaluate(model, records, codec, statistics, lossFunction, config, context):
+def sharedSizes(records, config, context, limits, split):
+    shared = [sizeIndex(config["data"], records, split) if context["rank"] == 0 else None]
+    if context["worldSize"] > 1:
+        distributed.broadcast_object_list(shared, src=0)
+    checkSizes(records, shared[0], limits)
+    return shared[0]
+
+
+def localEvaluationBatches(sizes, limits, seed):
+    # A one-node forward can use a different FP32 linear algebra kernel when
+    # merged. Preserve singleton predictions for checkpoint selection.
+    singles = [[i] for i, (atoms, _) in enumerate(sizes) if atoms == 1]
+    indices = [i for i, (atoms, _) in enumerate(sizes) if atoms > 1]
+    plan = dynamicPlan([sizes[i] for i in indices], limits, seed, world=1, rank=0)
+    return singles + [[indices[i] for i in batch] for batch in plan.batches]
+
+
+def evaluationLoader(records, config, context, split="validation"):
+    shard = slice(context["rank"], None, context["worldSize"])
+    training = config["training"]
+    limits = batchLimits(training)
+    batches = None
+    if limits:
+        sizes = sharedSizes(records, config, context, limits, split)
+        seed = int(config["data"]["validationMaskSeed"])
+        # The shard already belongs to this rank. A local plan retains every tail.
+        batches = localEvaluationBatches(sizes[shard], limits, seed)
+    return makeLoader(records[shard], training, batches=batches)
+
+
+def forwardBatch(model, samples, codec, statistics, seed, epoch, maskRatio):
+    inputs, targets = zip(*(prepareSample(sample, codec, statistics, seed=seed,
+                                          epoch=epoch, maskRatio=maskRatio) for sample in samples))
+    edgeCounts = [len(item["hiddenMask"]) for item in inputs]
+    modelInput = mergeModelInputs(inputs)
+    del inputs
+    return model(modelInput)["qPrediction"].split(edgeCounts), targets
+
+
+def evaluate(model, records, codec, statistics, lossFunction, config, context, *, loader=None, split="validation"):
     model = unwrapModel(model)
     model.eval()
-    localRecords = records[context["rank"]::context["worldSize"]]
+    if loader is None:
+        loader = evaluationLoader(records, config, context, split)
+    limits = batchLimits(config["training"])
+    device = context["device"]
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    started = time.monotonic()
     sums = {"loss": 0.0, "actualMaskRatio": 0.0, "rawMae": 0.0}
     count = 0
-    # TraceGrad computes feature derivatives even in eval: no global no_grad/inference_mode.
-    with torch.enable_grad():
-        for (sample,) in makeLoader(localRecords, config["training"]):
-            modelInput, target = prepareSample(sample, codec, statistics,
-                seed=int(config["data"]["validationMaskSeed"]), epoch=0,
-                maskRatio=float(config["data"]["maskRatio"]))
-            output = model(modelInput)
-            loss = lossFunction(output["qPrediction"], target)
+    seed = int(config["data"]["validationMaskSeed"])
+    for samples in loader:
+        if limits and (sum(len(s["atomicNumbers"]) for s in samples) > limits[0] or
+                       sum(s["edgeIndex"].shape[1] for s in samples) > limits[1]):
+            raise ValueError(f"{split} batch exceeds its budget; rebuild the size index")
+        # TraceGrad needs derivatives in the forward pass. Metrics only need values.
+        with torch.enable_grad():
+            predictions, targets = forwardBatch(model, samples, codec, statistics, seed, 0,
+                                                 float(config["data"]["maskRatio"]))
+        predictions = [prediction.detach() for prediction in predictions]
+        for prediction, target, sample in zip(predictions, targets, samples):
+            loss = lossFunction(prediction, target)
             if not torch.isfinite(loss):
-                raise FloatingPointError(f"Nonfinite validation loss: {sample['materialId']}")
-            sums["rawMae"] += lossFunction.metrics(output["qPrediction"].detach(), target)["rawMae"]
-            sums["loss"] += float(loss.detach())
-            sums["actualMaskRatio"] += float(modelInput["hiddenMask"].float().mean())
+                raise FloatingPointError(f"Nonfinite {split} loss: {sample['materialId']}")
+            metrics = lossFunction.metrics(prediction, target)
+            sums["loss"] += float(loss)
+            sums["rawMae"] += metrics["rawMae"]
+            sums["actualMaskRatio"] += metrics["actualMaskRatio"]
             count += 1
-            del output, loss, modelInput, target
-    return reduceMetrics(sums, count, context)
+        del predictions, targets, prediction, target
+    metrics, count = reduceMetrics(sums, count, context)
+    if count != len(records):
+        raise RuntimeError(f"{split} evaluated {count} of {len(records)} materials")
+    peak = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0.
+    maxima = torch.tensor([time.monotonic() - started, peak], dtype=torch.float64, device=device)
+    if context["worldSize"] > 1:
+        distributed.all_reduce(maxima, op=distributed.ReduceOp.MAX)
+    metrics["elapsedSeconds"], metrics["peakMemoryMiB"] = maxima.tolist()
+    return metrics, count
 
 
-def trainRun(config, resumePath=None):
+def trainBatch(model, samples, codec, statistics, lossFunction, config, epoch, lossWeight):
+    """Run a complete training microbatch, retaining equal weight per material."""
+    predictions, targets = forwardBatch(model, samples, codec, statistics, int(config["seed"]),
+                                        epoch, float(config["data"]["maskRatio"]))
+    loss = lossFunction(predictions, targets)
+    if not torch.isfinite(loss):
+        raise FloatingPointError(f"Nonfinite training loss: {[s['materialId'] for s in samples]}")
+    (loss * lossWeight).backward()
+    sums = {"loss": float(loss.detach()) * len(samples), "rawMae": 0., "actualMaskRatio": 0.}
+    for predicted, target in zip(predictions, targets):
+        metrics = lossFunction.metrics(predicted.detach(), target)
+        for key in ("rawMae", "actualMaskRatio"):
+            sums[key] += metrics[key]
+    return sums
+
+
+def trainRun(config, resumePath=None, switchToDynamic=False):
     context = initializeDistributed(config["training"])
     logger = None
     success = False
@@ -106,16 +183,34 @@ def trainRun(config, resumePath=None):
             raise ValueError("A structure group crosses dataset partitions")
         if len(trainRecords) < context["worldSize"] or not validationRecords:
             raise ValueError("Need at least one training material per rank and a nonempty validation set")
+        training = config["training"]
+        world, rank = context["worldSize"], context["rank"]
+        limits = batchLimits(training)
+        sizes = sharedSizes(trainRecords, config, context, limits, "train") if limits else None
+        validationLoader = evaluationLoader(validationRecords, config, context)
         codec = SocCodec(device=context["device"], dtype=torch.float32)
         model = ReconstructionModel(config["model"]).to(context["device"])
         optimizer = createOptimizer(model, config["optimizer"])
         scheduler = createScheduler(optimizer, config["scheduler"], config["training"]["epochs"], config["seed"])
         progress = {"epoch": 0, "nextSampleOffset": 0, "globalStep": 0, "bestValidationLoss": math.inf}
         checkpoint = readCheckpoint(resumePath) if resumePath else None
+        if switchToDynamic:
+            if not checkpoint or not limits or batchLimits(checkpoint["config"]["training"]):
+                raise ValueError("--switchToDynamic requires a fixed-batch checkpoint and dynamic limits")
+            if checkpoint["progress"]["nextSampleOffset"] != 0:
+                raise ValueError("Switch batching at an epoch boundary (nextSampleOffset must be zero)")
+            output = Path(config["outputDir"]).resolve()
+            previousDirs = (Path(resumePath).resolve().parent, Path(checkpoint["config"]["outputDir"]).resolve())
+            if output in previousDirs or (output.exists() and any(output.iterdir())):
+                raise ValueError("Switch batching into a fresh outputDir")
         if checkpoint:
             previousConfig = copy.deepcopy(checkpoint["config"])
             currentConfig = copy.deepcopy(config)
             for candidate in (previousConfig, currentConfig):
+                if switchToDynamic:
+                    for key in ("maxAtomsPerDevice", "maxEdgesPerDevice", "bucketSize", "perDeviceBatchSize"):
+                        candidate["training"].pop(key, None)
+                    candidate["data"].pop("sizeIndexPath", None)
                 for key in ("outputDir", "runName", "logging"):
                     candidate.pop(key, None)
                 for key in ("maxOptimizerSteps", "ncclTimeoutMinutes"):
@@ -131,12 +226,20 @@ def trainRun(config, resumePath=None):
             optimizer.load_state_dict(checkpoint["optimizer"])
             scheduler.load_state_dict(checkpoint["scheduler"])
             progress.update(checkpoint["progress"])
+            if switchToDynamic:
+                progress["bestValidationLoss"] = math.inf
+        if limits:
+            digest = configDigest({"plannerVersion": 1, "sizes": sizes})
+            if checkpoint and not switchToDynamic and progress.get("batchPlanDigest") != digest:
+                raise ValueError("Resume batch planner or training sizes mismatch")
+            progress.update(batchPlanDigest=digest, nextBatchOffset=progress.get("nextBatchOffset", 0))
+            progress.pop("nextSampleOffset", None)
         if context["worldSize"] > 1:
             model = DistributedDataParallel(model,
                 device_ids=[context["localRank"]] if context["device"].type == "cuda" else None,
                 find_unused_parameters=bool(config["training"].get("findUnusedParameters", True)))
         logger = ExperimentLogger(config, config["outputDir"], context["rank"],
-                                  checkpoint.get("wandbRunId") if checkpoint else None)
+                                  checkpoint.get("wandbRunId") if checkpoint and not switchToDynamic else None)
         if checkpoint:
             restoreRandomState(checkpoint["randomStates"][context["rank"]])
         outputDir = Path(config["outputDir"])
@@ -158,49 +261,51 @@ def trainRun(config, resumePath=None):
         if int(config["training"]["epochs"]) < 1 or (maximum is not None and int(maximum) < 1):
             raise ValueError("epochs and maxOptimizerSteps must be positive")
         stop = maximum is not None and progress["globalStep"] >= int(maximum)
+        previousPeak = 0
         firstEpoch = int(progress["epoch"])
         for epoch in range(firstEpoch, int(config["training"]["epochs"])):
             if stop:
                 break
             model.train()
             scheduler.step(epoch)
-            generator = torch.Generator().manual_seed(int(config["seed"]) + epoch)
-            order = torch.randperm(len(trainRecords), generator=generator).tolist()
-            # Drop only the epoch's tail to keep ranks synchronized without duplicating materials.
-            usable = len(order) // context["worldSize"] * context["worldSize"]
-            rankOrder = order[:usable][context["rank"]::context["worldSize"]]
-            offset = int(progress["nextSampleOffset"]) if epoch == firstEpoch else 0
-            records = [trainRecords[index] for index in rankOrder[offset:]]
+            seed = int(config["seed"]) + epoch
+            if limits:
+                plan = dynamicPlan(sizes, limits, seed, world, rank)
+                offset = progress["nextBatchOffset"]
+            else:
+                plan = fixedPlan(len(trainRecords), seed, world, rank, batchSize)
+                offset = progress["nextSampleOffset"] // batchSize
             optimizer.zero_grad(set_to_none=True)
             windowSums = {"loss": 0.0, "actualMaskRatio": 0.0, "rawMae": 0.0}
-            windowCount = 0
-            consumed = 0
-            for samples in makeLoader(records, config["training"], batchSize):
+            consumed = windowCount = windowAtoms = windowEdges = 0
+            cuda = context["device"].type == "cuda"
+            previousPeak = max(previousPeak, torch.cuda.max_memory_allocated()) if cuda else 0
+            if cuda:
+                torch.cuda.reset_peak_memory_stats()
+            windowStarted = time.monotonic()
+            loader = makeLoader(trainRecords, training, batches=plan.batches[offset:])
+            for index, samples in enumerate(loader, offset):
+                if limits:
+                    for i, sample in zip(plan.batches[index], samples):
+                        actual = (len(sample["atomicNumbers"]), sample["edgeIndex"].shape[1])
+                        if actual != sizes[i]:
+                            raise ValueError(f"Size index is stale for {sample['materialId']}: "
+                                             f"expected {sizes[i]}, found {actual}; rebuild the size index")
                 if windowCount == 0:
-                    windowSize = min(batchSize * accumulation, len(records) - consumed)
+                    windowEnd = min(index + accumulation, len(plan.batches))
+                    globalCount = sum(plan.materialCounts[index:windowEnd])
                 batchCount = len(samples)
                 consumed += batchCount
                 windowCount += batchCount
-                updateNow = windowCount == windowSize
+                updateNow = index + 1 == windowEnd
                 sync = contextlib.nullcontext() if updateNow or context["worldSize"] == 1 else model.no_sync()
                 with sync:
-                    inputs, targets = zip(*(prepareSample(sample, codec, statistics,
-                        seed=int(config["seed"]), epoch=epoch, maskRatio=float(config["data"]["maskRatio"]))
-                        for sample in samples))
-                    modelInput = mergeModelInputs(inputs)
-                    edgeCounts = [len(item["hiddenMask"]) for item in inputs]
-                    del inputs
-                    predictions = model(modelInput)["qPrediction"].split(edgeCounts)
-                    loss = lossFunction(predictions, targets)
-                    if not torch.isfinite(loss):
-                        raise FloatingPointError(f"Nonfinite training loss: {[s['materialId'] for s in samples]}")
-                    (loss * (batchCount / windowSize)).backward()
-                for predicted, target in zip(predictions, targets):
-                    materialMetrics = lossFunction.metrics(predicted.detach(), target)
-                    windowSums["rawMae"] += materialMetrics["rawMae"]
-                    windowSums["actualMaskRatio"] += materialMetrics["actualMaskRatio"]
-                windowSums["loss"] += float(loss.detach()) * batchCount
-                del loss, predictions, modelInput, targets, predicted, target
+                    sums = trainBatch(model, samples, codec, statistics, lossFunction, config, epoch,
+                                      batchCount * world / globalCount)
+                for key, value in sums.items():
+                    windowSums[key] += value
+                windowAtoms += sum(len(item["atomicNumbers"]) for item in samples)
+                windowEdges += sum(item["edgeIndex"].shape[1] for item in samples)
                 if not updateNow:
                     continue
                 clip = config["training"].get("clipGradientNorm")
@@ -209,23 +314,45 @@ def trainRun(config, resumePath=None):
                     float(clip) if clip is not None else math.inf, error_if_nonfinite=True)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
-                progress.update(epoch=epoch, nextSampleOffset=offset + consumed,
-                                globalStep=int(progress["globalStep"]) + 1)
+                progress["globalStep"] += 1
+                if limits:
+                    progress["nextBatchOffset"] = index + 1
+                else:
+                    progress["nextSampleOffset"] = offset * batchSize + consumed
                 metrics, materialCount = reduceMetrics(windowSums, windowCount, context)
+                peak = torch.cuda.max_memory_allocated() if cuda else 0
+                previousPeak = max(previousPeak, peak)
+                totalSizes = torch.tensor([windowAtoms, windowEdges], dtype=torch.int64, device=context["device"])
+                elapsed = time.monotonic() - windowStarted
+                maxima = torch.tensor([peak / 2**20, elapsed], dtype=torch.float64, device=context["device"])
+                if world > 1:
+                    distributed.all_reduce(totalSizes)
+                    distributed.all_reduce(maxima, op=distributed.ReduceOp.MAX)
+                atoms, edges = totalSizes.tolist()
+                stepPeak, seconds = maxima.tolist()
                 logger.log({**{f"train/{key}": value for key, value in metrics.items()},
                             "train/gradientNorm": float(gradientNorm), "train/materialsInStep": materialCount,
-                            "train/epoch": epoch, "train/epochTailDropped": len(order) - usable,
+                            "train/epoch": epoch, "train/epochTailDropped": plan.dropped,
+                            "train/atomsInStep": atoms, "train/edgesInStep": edges,
+                            "train/materialsPerSecond": materialCount / seconds,
+                            "train/edgesPerSecond": edges / seconds,
+                            "system/stepPeakMemoryMiB": stepPeak,
                             "train/learningRate": optimizer.param_groups[0]["lr"],
-                            "system/maxMemoryMiB": torch.cuda.max_memory_allocated() / 2**20
-                               if context["device"].type == "cuda" else 0.0}, progress["globalStep"])
+                            "system/maxMemoryMiB": previousPeak / 2**20}, progress["globalStep"])
                 windowSums = {"loss": 0.0, "actualMaskRatio": 0.0, "rawMae": 0.0}
-                windowCount = 0
+                windowCount = windowAtoms = windowEdges = 0
+                if cuda:
+                    torch.cuda.reset_peak_memory_stats()
+                windowStarted = time.monotonic()
                 if maximum is not None and progress["globalStep"] >= int(maximum):
                     stop = True
                     break
-            if progress["nextSampleOffset"] >= len(rankOrder):
-                progress.update(epoch=epoch + 1, nextSampleOffset=0)
-            validation, count = evaluate(model, validationRecords, codec, statistics, lossFunction, config, context)
+            cursor = "nextBatchOffset" if limits else "nextSampleOffset"
+            if progress[cursor] >= (len(plan.batches) if limits else sum(map(len, plan.batches))):
+                progress.update(epoch=epoch + 1)
+                progress[cursor] = 0
+            validation, count = evaluate(model, validationRecords, codec, statistics, lossFunction, config, context,
+                                         loader=validationLoader)
             logger.log({**{f"validation/{key}": value for key, value in validation.items()},
                         "validation/materialCount": count}, progress["globalStep"])
             improved = validation["loss"] < progress["bestValidationLoss"]

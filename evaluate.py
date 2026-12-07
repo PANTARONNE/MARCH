@@ -34,7 +34,7 @@ def main():
         model.load_state_dict(checkpoint["model"])
         codec = SocCodec(device=context["device"])
         metrics, count = evaluate(model, records, codec, checkpoint["statistics"],
-                                  ReconstructionLoss(codec), config, context)
+                                  ReconstructionLoss(codec), config, context, split=args.split)
         if context["rank"] == 0:
             result = {"split": args.split, "materials": count, **metrics}
             text = json.dumps(result, indent=2)

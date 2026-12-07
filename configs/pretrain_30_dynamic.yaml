@@ -1,0 +1,9 @@
+extends: pretrain_30.yaml
+runName: marchPretrainDynamic
+outputDir: runs/pretrain_30_dynamic
+training:
+  # Initial calibration candidates: largest single crystal in this training split.
+  # Measure on an allocated GPU with calibrateBatch.py --measure before training.
+  maxAtomsPerDevice: 384
+  maxEdgesPerDevice: 40000
+  bucketSize: 512

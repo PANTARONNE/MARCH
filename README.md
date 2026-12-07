@@ -53,6 +53,30 @@ python evaluate.py --config configs/server.yaml --checkpoint runs/serverPretrain
 
 检查点保存模型、优化器、调度器、逐 rank 随机状态、epoch 内样本偏移、清单、冻结统计和 wandb ID。恢复要求相同 worldSize、数据清单及统计，允许修改输出目录、运行名、日志设置和 `maxOptimizerSteps`；其余训练语义须保持一致。CUDA scatter 的数值非确定性意味着不承诺逐位一致。
 
+### 按原子数和边数动态组批
+
+`configs/pretrain_30_dynamic.yaml` 给出了当前训练集的标定起点。每卡每次前向同时满足 `training.maxAtomsPerDevice` 和 `training.maxEdgesPerDevice`。首次使用时，rank 0 从训练缓存读取大小，写入 manifest 同目录的 `*.train-sizes.json`。每个 epoch 将训练材料打乱，在 `bucketSize`（默认 256）个材料的窗口内按原子数排序并装批。DDP 将边数接近的 batch 分给同一轮的各卡，随机化轮次和卡间顺序。每个累积窗口按所有卡实际处理的材料总数平均损失。单个材料超预算时，启动检查会列出其 ID 和大小。
+
+```bash
+# CPU 预览候选 batch 的材料 ID、原子数和边数
+python calibrateBatch.py --config configs/pretrain_30_dynamic.yaml
+
+# 在一张空闲卡上重复实测前向、反向、梯度累积和 Adam 更新
+CUDA_VISIBLE_DEVICES=0 python calibrateBatch.py --config configs/pretrain_30_dynamic.yaml --measure
+```
+
+标定时可用 `--maxAtomsPerDevice`、`--maxEdgesPerDevice` 尝试其他上限。比较各档输出的 `allocatedMiB`、`reservedMiB` 和耗时，并为 DDP 通信及未抽到的 batch 留出余量。选定上限后，将实测值写入动态配置，再从 epoch 边界的旧 checkpoint 切换。切换会继承模型、优化器、调度器与进度，在新目录内重新记录最佳验证损失。
+
+```bash
+CONFIG=configs/pretrain_30_dynamic.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
+  --switchToDynamic --resume runs/pretrain_30_resume/latest.pt
+# 后续以动态 checkpoint 精确续训
+CONFIG=configs/pretrain_30_dynamic.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
+  --resume runs/pretrain_30_dynamic/latest.pt
+```
+
+`metrics.jsonl` 的 `system/stepPeakMemoryMiB` 是单次优化步骤内各卡已分配显存峰值的最大值。`train/materialsPerSecond`、`train/edgesPerSecond` 是该步的全局吞吐。可结合 `train/materialsInStep` 比较不同预算下的有效 batch 大小。验证复用训练的原子数、边数和分桶预算，各卡独立组批，单原子晶体单独前向以保持 FP32 指标可比。所有指标按晶体等权汇总。固定组批配置仍逐晶体验证。验证日志的 `validation/elapsedSeconds` 和 `validation/peakMemoryMiB` 分别记录耗时和各卡最高分配显存，首次建索引耗时另计。
+
 ## 模块边界和可替换接口
 
 | 模块 | 责任 |
