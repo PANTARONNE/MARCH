@@ -55,23 +55,23 @@ python evaluate.py --config configs/server.yaml --checkpoint runs/serverPretrain
 
 ### 按原子数和边数动态组批
 
-`configs/pretrain_30_dynamic.yaml` 给出了当前训练集的标定起点。每卡每次前向同时满足 `training.maxAtomsPerDevice` 和 `training.maxEdgesPerDevice`。首次使用时，rank 0 从训练缓存读取大小，写入 manifest 同目录的 `*.train-sizes.json`。每个 epoch 将训练材料打乱，在 `bucketSize`（默认 256）个材料的窗口内按原子数排序并装批。DDP 将边数接近的 batch 分给同一轮的各卡，随机化轮次和卡间顺序。每个累积窗口按所有卡实际处理的材料总数平均损失。单个材料超预算时，启动检查会列出其 ID 和大小。
+`configs/pretrain_30.yaml` 给出了当前训练集的标定起点。每卡每次前向同时满足 `training.maxAtomsPerDevice` 和 `training.maxEdgesPerDevice`。首次使用时，rank 0 从训练缓存读取大小，写入 manifest 同目录的 `*.train-sizes.json`。每个 epoch 将训练材料打乱，在 `bucketSize`（默认 256）个材料的窗口内按原子数排序并装批。DDP 将边数接近的 batch 分给同一轮的各卡，随机化轮次和卡间顺序。每个累积窗口按所有卡实际处理的材料总数平均损失。单个材料超预算时，启动检查会列出其 ID 和大小。
 
 ```bash
 # CPU 预览候选 batch 的材料 ID、原子数和边数
-python calibrateBatch.py --config configs/pretrain_30_dynamic.yaml
+python calibrateBatch.py --config configs/pretrain_30.yaml
 
 # 在一张空闲卡上重复实测前向、反向、梯度累积和 Adam 更新
-CUDA_VISIBLE_DEVICES=0 python calibrateBatch.py --config configs/pretrain_30_dynamic.yaml --measure
+CUDA_VISIBLE_DEVICES=0 python calibrateBatch.py --config configs/pretrain_30.yaml --measure
 ```
 
 标定时可用 `--maxAtomsPerDevice`、`--maxEdgesPerDevice` 尝试其他上限。比较各档输出的 `allocatedMiB`、`reservedMiB` 和耗时，并为 DDP 通信及未抽到的 batch 留出余量。选定上限后，将实测值写入动态配置，再从 epoch 边界的旧 checkpoint 切换。切换会继承模型、优化器、调度器与进度，在新目录内重新记录最佳验证损失。
 
 ```bash
-CONFIG=configs/pretrain_30_dynamic.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
+CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
   --switchToDynamic --resume runs/pretrain_30_resume/latest.pt
 # 后续以动态 checkpoint 精确续训
-CONFIG=configs/pretrain_30_dynamic.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
+CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
   --resume runs/pretrain_30_dynamic/latest.pt
 ```
 

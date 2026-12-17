@@ -1,14 +1,22 @@
 # Copy and adapt these paths for your Linux server.
 extends: pretrain.yaml
-outputDir: runs/pretrain_30
+runName: marchPretrainDynamic
+outputDir: runs/pretrain_30_dynamic
 data:
+  maskRatio: 0.30
   sourceRoot: /mnt/hamData/Materials_HAM_SOC_DATABASE
-  cacheRoot: /srv/work/cache/wzy/HAM_SOC_DATABASE/pretrain
+  cacheRoot: /srv/cache/wzy/HAM_SOC_DATABASE/pretrain
   manifestPath: runs/dataPreparation/manifest.json
   statisticsPath: runs/dataPreparation/statistics.json
 logging:
   mode: offline
 training:
+  numworkers: 2
   perDeviceBatchSize: 3
   gradientAccumulation: 2
   ncclTimeoutMinutes: 60
+  # Initial calibration candidates: largest single crystal in this training split.
+  # Measure on an allocated GPU with calibrateBatch.py --measure before training.
+  maxAtomsPerDevice: 384
+  maxEdgesPerDevice: 40000
+  bucketSize: 512
