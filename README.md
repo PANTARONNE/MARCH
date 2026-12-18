@@ -1,6 +1,6 @@
 # MARCH
 
-完整 SOC 哈密顿矩阵的掩码重建预训练初版。默认选择约 4,000 个晶体，按材料/等价结构分组为约 3,500 训练、250 验证、250 测试；目标掩码比例 30%，仅优化重建损失。此阶段提供预训练及可复用编码器，不包含下游性质训练。
+MARCH 支持完整 SOC 哈密顿矩阵的掩码重建（H → H）和晶体结构到哈密顿矩阵的全块预测（StoH）。排除 18 个在 Materials Project 中未找到或已弃用的 ID 后，服务器数据集包含 13,600 个训练、1,690 个验证和 1,690 个测试晶体。调整比例时，按固定种子将验证集的 8 个和测试集的 9 个单材料结构组移入训练集。两个任务共享等变主干和重建头，提供可迁移的编码器。
 
 ## 本机运行
 
@@ -77,13 +77,38 @@ CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
 
 `metrics.jsonl` 的 `system/stepPeakMemoryMiB` 是单次优化步骤内各卡已分配显存峰值的最大值。`train/materialsPerSecond`、`train/edgesPerSecond` 是该步的全局吞吐。可结合 `train/materialsInStep` 比较不同预算下的有效 batch 大小。验证复用训练的原子数、边数和分桶预算，各卡独立组批，单原子晶体单独前向以保持 FP32 指标可比。所有指标按晶体等权汇总。固定组批配置仍逐晶体验证。验证日志的 `validation/elapsedSeconds` 和 `validation/peakMemoryMiB` 分别记录耗时和各卡最高分配显存，首次建索引耗时另计。
 
+### 结构到哈密顿矩阵预训练（StoH）
+
+`configs/pretrain_StoH.yaml` 继承 `pretrain_30.yaml`。从随机权重训练，复用同一份 manifest、晶体缓存和组批索引。训练入口、四层 NextHAM、TraceGrad、SOC 头、Adam 和学习率调度保持一致。只替换输入编码器，同种子下共享模块的初始参数相同。各模块参数量见 `runMetadata.json` 的 `moduleParameters`。
+
+在已有训练缓存的服务器上运行以下命令。首次训练先拟合独立统计量，恢复训练时沿用同一文件。
+
+```bash
+export CONFIG=configs/pretrain_StoH.yaml
+python fitStatistics.py --config "$CONFIG" --device cuda
+CUDA_VISIBLE_DEVICES=0 python calibrateBatch.py --config "$CONFIG" --measure
+NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh
+
+# 中断后恢复
+NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh --resume runs/pretrain_StoH/latest.pt
+# 仅在最终评估时使用测试集
+python evaluate.py --config "$CONFIG" --checkpoint runs/pretrain_StoH/best.pt --split test
+```
+
+- `model.inputMode: structureOnly` 只允许 `atomicNumbers`、`edgeIndex`、`edgeVec` 进入模型。预测范围是缓存中的周期块。推理时需要按同样的规则提供周期图。未指定模式的旧配置继续使用 `hAndS`。
+- 对每个晶体在全部有效块上计算 `cAll = Re⟨S,H⟩ / ⟨S,S⟩`，监督目标为 `H - cAll S`。原始能量零点无法从定零后的预测单独恢复。只用训练集的定零 H 拟合分组 RMS，保存到 `runs/dataPreparation/statistics_StoH.json`。不同任务的统计文件不能混用。
+- StoH 训练的 `actualMaskRatio` 为 0，`supervisedRatio` 为 1。所有有效块参与现有分层损失，按全块验证损失选择 `best.pt`。验证和测试同时报告 `rawMae`、`onsiteMae`、`offsiteMae`，每类仅平均含该类块的材料。
+- 继承的 `maskRatio: 0.30` 只用于配对评分。复用 H → H 的验证种子、闭包和重采样，在可见集合上分别对预测 H 和真值 H 求能量参考，只对隐藏块的有效矩阵元计算 `paired30RawMae`。实际掩码比例见 `paired30ActualMaskRatio`。该过程复用同一次前向，评分侧的 S 和真值不会进入模型。
+
+**数值保护与历史结果**　新训练的 H → H 和 StoH 都在 NextHAM 等变归一化之前，对每个节点或边的同一类非标量 irrep 计算均方值。若均方值低于 FP32 的机器精度，就将整组置零，避免几何对称性造成的舍入残差被逐层放大。对应的 RMS 阈值约为 `3.45e-4`，见 `runMetadata.json` 的 `irrepRmsFloor`。归一化层的原始 epsilon 和可训练参数不变。模型通过 PyTorch `state_dict` 的版本元数据区分新旧行为。旧 H → H 检查点在评估、恢复及再次保存时沿用原算法，阈值为 0。严格配对时应从同一随机种子重新训练两条路线。
+
 ## 模块边界和可替换接口
 
 | 模块 | 责任 |
 | --- | --- |
 | `march/data` | 18 字段加载、周期图、结构划分、保守闭包、可见参考、冻结统计 |
 | `march/codec` | 官方 SOC 分解/逆变换、壳层排列、有效 irrep 元数据、官方旋转 |
-| `march/models` | H/S 输入编码、四层 NextHAM 骨架、TraceGrad、编码器接口 |
+| `march/models` | H/S 或纯结构输入编码、四层 NextHAM 骨架、TraceGrad、编码器接口 |
 | `march/heads` | 独立完整 SOC 重建头，可替换或扩展性质头 |
 | `march/losses` | 重复副本合并、Hermitian 投影、纯重建分层损失 |
 | `march/optim` | 独立优化器和调度器工厂 |
@@ -97,7 +122,7 @@ CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
 ## 数学与数据约定
 
 - 原始文件为已审核的 18 字段列表，只使用结构、元素、边、H[15]、S[16] 和支持[17]；内存映射避免加载保留在文件中的大型本征向量。紧凑缓存不保存谱、H0、deltaH、费米能等 H 派生输入。
-- 原始矩阵为 spin-major `[E,54,54]`，空间基组为四 s、两 p、两 d、一 f 壳层。官方分解使用 shell-pair-major `[E,4,729]`。编码器和头的张量积为全部高阶 SOC 通道提供数值及梯度通路，包括 onsite。轨道支持显式编码为 81 个壳层对偶标量。
+- 原始矩阵为 spin-major `[E,54,54]`，空间基组为四 s、两 p、两 d、一 f 壳层。官方分解使用 shell-pair-major `[E,4,729]`。H/S 编码器将轨道支持显式编码为 81 个壳层对偶标量。StoH 仅在标签与评分侧使用轨道支持。
 - 周期边满足 `edgeVec = T @ lattice + position[dst] - position[src]`。全部保存的有效块参与消息传递，没有距离专家或按 H 幅值构图。支持由轨道元数据决定；padding 不监督，真实零值监督。
 - `maskGroup` 只依赖几何、元素和轨道支持，联合 Hermitian、重复和候选空间群副本；按有效块数选择最接近目标比例的闭包。对称性强的材料可能无法精确达到 30%，日志报告实际比例；无法形成可见/隐藏集合时明确排除。默认不使用时间反演。
 - `lossOrbit` 由完整轨道—自旋 H/S 协变验证得到，仅供监督分组。实际电子态不满足某几何对称性时仍保守联合遮蔽，不对其施加空间群投影，也不通过该协变检查决定输入或抽样。
@@ -112,17 +137,21 @@ CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
 
 wandb 默认 project=MARCH、mode=online；凭据从标准环境变量或已有登录读取，项目不保存密钥。配置可设 `offline`，随后用 `wandb sync <离线目录>` 同步。只记录指标、配置和运行元数据，不上传原始 H/S。`runs/...` 保存 resolvedConfig、metrics.jsonl、wandbRun、latest/best 检查点及 summary；best 只由验证重建损失选择。
 
-实际验收：39 项单元/物理测试通过；真实 CUDA 8 步训练及续训至 10 步通过；主宽度 CUDA 前反向通过；双进程 CPU DDP 梯度一致性、梯度累积和恢复通过；固定真实小样本 25 步损失从 1.01535 降至 0.31182。详细证据见 [验收记录](reports/validation.md)。
+早期 H → H 的验收数据见[历史记录](reports/validation.md)。StoH 的配置继承、同种子初始化、输入隔离、能量平移、全块监督、物理对称性和配对评分由 `tests/testStoH.py` 检查。下列 GPU 检查使用完整训练集统计文件时，需先按上文拟合该文件。
 
 ```bash
 python -m pytest
 MARCH_SMOKE_SOURCE=/mnt/y/Materials_HAM_SOC_DATABASE/mp-1.pth python -m pytest tests/testData.py
 python tests/checkModelGpu.py
 python tests/checkOverfit.py
+python tests/checkModelGpu.py --config configs/pretrain_StoH.yaml --report runs/stoHChecks/mainGpu.json
+python tests/checkOverfit.py --config configs/pretrain_StoH.yaml --report runs/stoHChecks/overfitGpu.json
+torchrun --standalone --nproc_per_node=4 tests/ddpConsistency.py \
+  --inputMode structureOnly --device cuda --seed 2026 --output runs/stoHChecks/ddp-2026.json
 # CPU 双进程验证，包含梯度累积和不完整的尾窗口：
 OMP_NUM_THREADS=2 torchrun --standalone --nproc_per_node=2 train.py --config configs/cpuDdpSmoke.yaml
 # 已有 GPU 冒烟检查点的离线续训示例：
 python train.py --config configs/smoke.yaml --resume runs/smokeOnline/latest.pt --outputDir runs/smokeResume --wandbMode offline --maxOptimizerSteps 10
 ```
 
-本机只有一张 RTX 4070。真正多 GPU/NCCL 运行及完整 4,000 材料加载/训练尚未执行，按本阶段要求留到服务器。
+四卡对照在更新参数之前先预热串行与 DDP 两条执行路径，使 TorchScript 在相同阶段执行。常规 FP32 训练的断点恢复可能存在舍入差异。需要逐位复核时，本次三步复现实验设置了 `CUBLAS_WORKSPACE_CONFIG=:4096:8`、`NCCL_ALGO=Ring`、`NCCL_PROTO=Simple`、`NCCL_MAX_NCHANNELS=1`，并在各进程启用 `torch.use_deterministic_algorithms(True)`，在 `torch.jit.optimized_execution(False)` 上下文内运行同一训练入口。这些诊断选项不会改变正式训练的默认设置。

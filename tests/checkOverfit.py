@@ -34,16 +34,17 @@ def main():
     manifest = json.loads(Path(config["data"]["manifestPath"]).read_text())
     statistics = json.loads(Path(config["data"]["statisticsPath"]).read_text())
     record = next(item for item in manifest["train"] if item["materialId"] == args.materialId)
-    sample = loadSample(record.get("cachePath") or record["sourcePath"])
+    sample = loadSample(record.get("cachePath") or record["sourcePath"],
+                        checkMask=config["model"].get("inputMode") != "structureOnly")
     started = time.monotonic()
     codec = SocCodec(device="cuda")
     model = ReconstructionModel(dict(config["model"], preset="smoke")).cuda().train()
     optimizer = createOptimizer(model, config["optimizer"])
     lossFunction = ReconstructionLoss(codec)
-    # Prepare once: material, mask, visible reference and normalized inputs stay fixed.
+    # Prepare once so both modes have fixed inputs and supervision.
     modelInput, target = prepareSample(sample, codec, statistics,
-        seed=int(config["seed"]), epoch=0, maskRatio=float(config["data"]["maskRatio"]))
-    frozenMask = modelInput["hiddenMask"].clone()
+        seed=int(config["seed"]), epoch=0, maskRatio=float(config["data"]["maskRatio"]), inputMode=model.inputMode)
+    frozenMask = target["hiddenMask"].clone()
     losses = []
     gradientNorms = []
     torch.cuda.reset_peak_memory_stats()
@@ -60,7 +61,7 @@ def main():
             float("inf"), error_if_nonfinite=True)
         gradientNorms.append(float(gradientNorm))
         optimizer.step()
-        if not torch.equal(modelInput["hiddenMask"], frozenMask):
+        if not torch.equal(target["hiddenMask"], frozenMask):
             raise AssertionError("Mask changed during fixed-sample optimization")
         print(json.dumps({"step": step, "loss": losses[-1], "gradientNorm": gradientNorms[-1]}), flush=True)
         del prediction, loss
@@ -77,7 +78,8 @@ def main():
         "materialId": sample["materialId"], "preset": "smoke", "hiddenWidth": model.hiddenIrreps.dim,
         "transformerLayers": len(model.backbone.blocks), "optimizerSteps": args.steps,
         "seed": int(config["seed"]), "maskEpoch": 0,
-        "hiddenIndices": frozenMask.nonzero().flatten().cpu().tolist(),
+        "inputMode": model.inputMode,
+        "hiddenIndices": frozenMask.nonzero().flatten().cpu().tolist() if "hiddenMask" in modelInput else [],
         "actualMaskRatio": target["actualMaskRatio"], "nodes": len(sample["atomicNumbers"]),
         "edges": sample["edgeIndex"].shape[1], "initialLoss": losses[0], "finalLoss": losses[-1],
         "relativeReduction": (losses[0] - losses[-1]) / max(losses[0], 1e-30),

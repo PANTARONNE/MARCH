@@ -8,6 +8,7 @@ from contextlib import nullcontext
 import json
 import multiprocessing
 import random
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import torch
@@ -77,6 +78,13 @@ def prepareData(config):
     requested = sum(int(dataConfig[key]) for key in ("trainCount", "validationCount", "testCount"))
     explicit = dataConfig.get("sourceIds")
     sources = [root / f"{identity}.pth" for identity in explicit] if explicit else discoverSources(root)
+    excludedIds = set(dataConfig.get("excludedMaterialIds", []))
+    if explicit and excludedIds.intersection(explicit):
+        raise ValueError(f"data.sourceIds includes excluded material IDs: {sorted(excludedIds.intersection(explicit))}")
+    if excludedIds:
+        sources = [source for source in sources
+                   if not (material := re.match(r"mp-\d+", source.stem))
+                   or material.group() not in excludedIds]
     if not explicit:
         random.Random(int(config["seed"])).shuffle(sources)
     metadata, excluded = [], []
@@ -93,6 +101,8 @@ def prepareData(config):
                           "requested": requested, "audit": item["audit"]}), flush=True)
     report = {"requested": requested, "accepted": len(metadata), "excluded": excluded,
               "sourceRoot": str(root), "explicitSmokeSelection": bool(explicit)}
+    if excludedIds:
+        report["excludedMaterialIds"] = sorted(excludedIds)
     (manifestPath.parent / "preparationAudit.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     if len(metadata) != requested:
         raise RuntimeError(f"Only {len(metadata)}/{requested} eligible samples; see preparationAudit.json")
@@ -104,6 +114,8 @@ def prepareData(config):
     manifest["maskClosure"] = "conservativeGeometryCandidates"
     manifest["timeReversal"] = False
     manifest["explicitSmokeSelection"] = bool(explicit)
+    if excludedIds:
+        manifest["excludedMaterialIds"] = sorted(excludedIds)
     manifestPath.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(json.dumps({"manifest": str(manifestPath), "counts": manifest["actualCounts"]}), flush=True)
     return manifest

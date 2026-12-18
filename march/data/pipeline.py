@@ -22,7 +22,7 @@ def officialRotate(raw, rotation):
                                         list(shellAngular), list(shellAngular))
 
 
-def loadSample(path, verifySymmetry=True):
+def loadSample(path, verifySymmetry=True, *, checkMask=True):
     """Read allowed fields only; compact files retain no spectra or alternative H."""
     path = Path(path)
     data = torch.load(str(path), map_location="cpu", weights_only=True, mmap=True)
@@ -80,7 +80,8 @@ def loadSample(path, verifySymmetry=True):
         "hermitianMaxError": float((hamiltonian - hamiltonian[sample["reverseIndex"]].mH).abs().max()),
     }
     # Admission and mask feasibility depend only on geometry and allowed S.
-    chooseReference(sample, seed=2026, epoch=0, maskRatio=.3)
+    if checkMask:
+        chooseReference(sample, seed=2026, epoch=0, maskRatio=.3)
     return sample
 
 
@@ -164,6 +165,26 @@ def chooseReference(sample, seed=2026, epoch=0, maskRatio=.3, maxAttempts=32):
     return hidden, reference
 
 
+def allBlockTarget(sample):
+    """Fix the energy origin on the label side only, independently of any split."""
+    overlap, hamiltonian = sample["overlap"], sample["hamiltonian"]
+    denominator = overlap.abs().square().sum()
+    if not torch.isfinite(denominator) or denominator <= 1e-12:
+        raise ValueError(f"{sample['materialId']}: invalid all-block overlap reference denominator")
+    reference = (overlap.conj() * hamiltonian).real.sum() / denominator
+    return hamiltonian - reference * overlap, reference
+
+
+def validateStatistics(statistics, inputMode):
+    """Legacy statistics use the visible-block gauge, including for S-only inputs."""
+    if inputMode not in ("hAndS", "sOnly", "structureOnly"):
+        raise ValueError(f"Unknown inputMode: {inputMode}")
+    expected = ("structureOnly", "allBlocks") if inputMode == "structureOnly" else ("hAndS", "visibleBlocks")
+    actual = statistics.get("inputMode", "hAndS"), statistics.get("energyReference", "visibleBlocks")
+    if actual != expected:
+        raise ValueError(f"Statistics inputMode/energyReference {actual} incompatible with {inputMode}")
+
+
 codecMetadata = weakref.WeakKeyDictionary()
 
 
@@ -222,11 +243,14 @@ def scaleTensors(sample, codec, statistics, channel):
     return scaleIrrep, scaleIrrep[:, codec.coefficientToIrrep]
 
 
-def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6):
+def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6, inputMode="hAndS"):
     """Fit frozen RMS statistics; all edge/irrep reductions are vectorized."""
     if scaleFloor <= 0:
         raise ValueError("scaleFloor must be positive")
-    accumulators = {"h": {}, "s": {}}
+    if inputMode not in ("hAndS", "sOnly", "structureOnly"):
+        raise ValueError(f"Unknown inputMode: {inputMode}")
+    structureOnly = inputMode == "structureOnly"
+    accumulators = {"h": {}} if structureOnly else {"h": {}, "s": {}}
     trainIds = []
     coefficientToIrrep = codec.coefficientToIrrep
     dimensions = normalizationMetadata(codec)["dimensions"]
@@ -234,9 +258,13 @@ def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6):
         if sample.get("split", "train") != "train":
             raise ValueError("Statistics may only be fitted on training samples")
         trainIds.append(sample["materialId"])
-        _, reference = chooseReference(sample, seed, 0, maskRatio)
-        centered = sample["hamiltonian"] - reference * sample["overlap"]
-        values = {"h": centered, "s": sample["overlap"]}
+        if structureOnly:
+            centered, _ = allBlockTarget(sample)
+            values = {"h": centered}
+        else:
+            _, reference = chooseReference(sample, seed, 0, maskRatio)
+            centered = sample["hamiltonian"] - reference * sample["overlap"]
+            values = {"h": centered, "s": sample["overlap"]}
         valid = codec.validIrreps(sample["support"].to(codec.device)).cpu().numpy()
         pairs, inverse = elementPairs(sample)
         for channel, raw in values.items():
@@ -263,9 +291,13 @@ def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6):
     if not trainIds:
         raise ValueError("Cannot fit scales on an empty training pool")
     result = {"schemaVersion": schemaVersion, "scaleFloor": scaleFloor,
-              "trainIds": sorted(trainIds), "seed": seed, "maskRatio": maskRatio,
+              "trainIds": sorted(trainIds), "seed": seed,
+              "inputMode": "structureOnly" if structureOnly else "hAndS",
+              "energyReference": "allBlocks" if structureOnly else "visibleBlocks",
               "normalization": "rmsWithoutMean",
               "trainingDigest": hashlib.sha256("\n".join(sorted(trainIds)).encode()).hexdigest()}
+    if not structureOnly:
+        result["maskRatio"] = maskRatio
     for channel, accumulator in accumulators.items():
         squareTotal = sum(value[0] for value in accumulator.values())
         countTotal = sum(value[1] for value in accumulator.values())
@@ -281,31 +313,39 @@ def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6):
 
 def prepareSample(sample, codec, statistics, seed=2026, epoch=0, maskRatio=.3, inputMode="hAndS"):
     """Return an allowlisted model input, separate from all supervision metadata."""
-    hidden, reference = chooseReference(sample, seed, epoch, maskRatio)
-    centered = sample["hamiltonian"] - reference * sample["overlap"]
-    masked = centered.clone()
-    masked[hidden] = 0
-    if inputMode == "sOnly":
-        masked.zero_()
-    elif inputMode != "hAndS":
-        raise ValueError("inputMode must be hAndS or sOnly")
-    scaleIrrep, qScale = scaleTensors(sample, codec, statistics, "h")
-    _, sScale = scaleTensors(sample, codec, statistics, "s")
+    validateStatistics(statistics, inputMode)
     device = codec.device
+    modelInput = {key: sample[key].to(device) for key in ("edgeIndex", "edgeVec", "atomicNumbers")}
+    scaleIrrep, qScale = scaleTensors(sample, codec, statistics, "h")
     with torch.no_grad():
-        qH = codec.encode(masked.to(device)) / qScale
-        qS = codec.encode(sample["overlap"].to(device)) / sScale
-        qTarget = codec.encode(centered.to(device))
-    modelInput = {key: sample[key].to(device) for key in (
-        "support", "edgeIndex", "edgeVec", "atomicNumbers")}
-    modelInput.update(qH=qH, qS=qS, hiddenMask=hidden.to(device))
+        if inputMode == "structureOnly":
+            centered, reference = allBlockTarget(sample)
+            # The loss calls its selector hiddenMask. All blocks are supervised,
+            # but no input feature is masked or marked as missing.
+            selected = torch.ones(len(centered), dtype=torch.bool, device=device)
+            actualMaskRatio = 0.0
+        else:
+            hidden, reference = chooseReference(sample, seed, epoch, maskRatio)
+            centered = sample["hamiltonian"] - reference * sample["overlap"]
+            masked = centered.clone()
+            masked[hidden] = 0
+            if inputMode == "sOnly":
+                masked.zero_()
+            _, sScale = scaleTensors(sample, codec, statistics, "s")
+            selected = hidden.to(device)
+            actualMaskRatio = float(hidden.float().mean())
+            modelInput.update(support=sample["support"].to(device), hiddenMask=selected,
+                              qH=codec.encode(masked.to(device)) / qScale,
+                              qS=codec.encode(sample["overlap"].to(device)) / sScale)
+        centered = centered.to(device)
+        qTarget = codec.encode(centered)
     target = {key: sample[key].to(device) for key in (
         "support", "reverseIndex", "duplicateGroup", "lossOrbit", "onsiteMask")}
-    target.update(materialId=sample["materialId"], hamiltonian=centered.to(device),
+    target.update(materialId=sample["materialId"], hamiltonian=centered,
                   qTarget=qTarget, qScale=qScale, scaleIrrep=scaleIrrep,
-                  validIrreps=codec.validIrreps(sample["support"].to(device)),
-                  hiddenMask=hidden.to(device), reference=reference.to(device),
-                  actualMaskRatio=float(hidden.float().mean()))
+                  validIrreps=codec.validIrreps(target["support"]),
+                  hiddenMask=selected, reference=reference.to(device),
+                  actualMaskRatio=actualMaskRatio)
     return modelInput, target
 
 

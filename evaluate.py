@@ -24,6 +24,8 @@ def main():
     try:
         setSeed(config["seed"])
         checkpoint = readCheckpoint(args.checkpoint)
+        if checkpoint["config"]["model"].get("inputMode", "hAndS") != config["model"].get("inputMode", "hAndS"):
+            raise ValueError("Evaluation inputMode must match the checkpoint")
         manifest = readJson(config["data"]["manifestPath"])
         if checkpoint["manifest"] != manifest:
             raise ValueError("Evaluation manifest must match the checkpoint split")

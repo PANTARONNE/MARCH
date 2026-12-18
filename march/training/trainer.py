@@ -12,7 +12,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Dataset
 from march.codec.socCodec import SocCodec
 from march.models.reconstructionModel import ReconstructionModel
-from march.data.pipeline import loadSample, prepareSample
+from march.data.pipeline import chooseReference, loadSample, prepareSample, validateStatistics
 from march.losses.reconstructionLoss import ReconstructionLoss
 from march.optim.optimizerFactory import createOptimizer
 from march.optim.schedulerFactory import createScheduler
@@ -32,7 +32,8 @@ class RecordDataset(Dataset):
 
     def __getitem__(self, index):
         record = self.records[index]
-        return loadSample(record.get("cachePath") or record["sourcePath"])
+        # Admission has already run. prepareSample selects the task's reference.
+        return loadSample(record.get("cachePath") or record["sourcePath"], checkMask=False)
 
 
 def makeLoader(records, config, batchSize=1, *, batches=None):
@@ -91,18 +92,30 @@ def evaluationLoader(records, config, context, split="validation"):
     return makeLoader(records[shard], training, batches=batches)
 
 
-def forwardBatch(model, samples, codec, statistics, seed, epoch, maskRatio):
+def forwardBatch(model, samples, codec, statistics, seed, epoch, maskRatio, inputMode="hAndS"):
     inputs, targets = zip(*(prepareSample(sample, codec, statistics, seed=seed,
-                                          epoch=epoch, maskRatio=maskRatio) for sample in samples))
-    edgeCounts = [len(item["hiddenMask"]) for item in inputs]
+                                          epoch=epoch, maskRatio=maskRatio, inputMode=inputMode)
+                            for sample in samples))
+    edgeCounts = [item["edgeIndex"].shape[1] for item in inputs]
     modelInput = mergeModelInputs(inputs)
     del inputs
     return model(modelInput)["qPrediction"].split(edgeCounts), targets
 
 
+def pairedEvaluationTarget(sample, seed, maskRatio, device):
+    """Use the H -> H closure, retries and true visible reference only for scoring."""
+    hidden, reference = chooseReference(sample, seed, epoch=0, maskRatio=maskRatio)
+    truth = sample["hamiltonian"][hidden] - reference * sample["overlap"][hidden]
+    return hidden.to(device), sample["overlap"].to(device), truth.to(device)
+
+
 def evaluate(model, records, codec, statistics, lossFunction, config, context, *, loader=None, split="validation"):
     model = unwrapModel(model)
     model.eval()
+    inputMode = config["model"].get("inputMode", "hAndS")
+    validateStatistics(statistics, inputMode)
+    structureOnly = inputMode == "structureOnly"
+    ratio = float(config["data"]["maskRatio"])
     if loader is None:
         loader = evaluationLoader(records, config, context, split)
     limits = batchLimits(config["training"])
@@ -112,6 +125,9 @@ def evaluate(model, records, codec, statistics, lossFunction, config, context, *
         torch.cuda.reset_peak_memory_stats(device)
     started = time.monotonic()
     sums = {"loss": 0.0, "actualMaskRatio": 0.0, "rawMae": 0.0}
+    if structureOnly:
+        sums.update(onsiteMae=0., offsiteMae=0., onsiteCount=0., offsiteCount=0.,
+                    pairedRawMae=0., pairedActualMaskRatio=0.)
     count = 0
     seed = int(config["data"]["validationMaskSeed"])
     for samples in loader:
@@ -120,20 +136,40 @@ def evaluate(model, records, codec, statistics, lossFunction, config, context, *
             raise ValueError(f"{split} batch exceeds its budget; rebuild the size index")
         # TraceGrad needs derivatives in the forward pass. Metrics only need values.
         with torch.enable_grad():
-            predictions, targets = forwardBatch(model, samples, codec, statistics, seed, 0,
-                                                 float(config["data"]["maskRatio"]))
+            predictions, targets = forwardBatch(model, samples, codec, statistics, seed, 0, ratio, inputMode)
         predictions = [prediction.detach() for prediction in predictions]
         for prediction, target, sample in zip(predictions, targets, samples):
             loss = lossFunction(prediction, target)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Nonfinite {split} loss: {sample['materialId']}")
-            metrics = lossFunction.metrics(prediction, target)
+            if structureOnly:
+                metrics = lossFunction.metrics(prediction, target,
+                    paired=pairedEvaluationTarget(sample, seed, ratio, device))
+                for key in ("pairedRawMae", "pairedActualMaskRatio"):
+                    sums[key] += metrics[key]
+                for onsite, name in ((True, "onsite"), (False, "offsite")):
+                    if (sample["onsiteMask"] == onsite).any():
+                        sums[name + "Mae"] += metrics[name + "Mae"]
+                        sums[name + "Count"] += 1
+            else:
+                metrics = lossFunction.metrics(prediction, target)
             sums["loss"] += float(loss)
             sums["rawMae"] += metrics["rawMae"]
             sums["actualMaskRatio"] += metrics["actualMaskRatio"]
             count += 1
         del predictions, targets, prediction, target
     metrics, count = reduceMetrics(sums, count, context)
+    if structureOnly:
+        # Both sums and counts have been divided by the global material
+        # count. Divide by the fraction containing each type to skip absences.
+        for name in ("onsite", "offsite"):
+            fraction = metrics.pop(name + "Count")
+            if fraction:
+                metrics[name + "Mae"] /= fraction
+            else:
+                metrics.pop(name + "Mae")
+        for suffix in ("RawMae", "ActualMaskRatio"):
+            metrics[f"paired{100 * ratio:g}{suffix}"] = metrics.pop("paired" + suffix)
     if count != len(records):
         raise RuntimeError(f"{split} evaluated {count} of {len(records)} materials")
     peak = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0.
@@ -146,13 +182,16 @@ def evaluate(model, records, codec, statistics, lossFunction, config, context, *
 
 def trainBatch(model, samples, codec, statistics, lossFunction, config, epoch, lossWeight):
     """Run a complete training microbatch, retaining equal weight per material."""
+    inputMode = config["model"].get("inputMode", "hAndS")
     predictions, targets = forwardBatch(model, samples, codec, statistics, int(config["seed"]),
-                                        epoch, float(config["data"]["maskRatio"]))
+                                        epoch, float(config["data"]["maskRatio"]), inputMode)
     loss = lossFunction(predictions, targets)
     if not torch.isfinite(loss):
         raise FloatingPointError(f"Nonfinite training loss: {[s['materialId'] for s in samples]}")
     (loss * lossWeight).backward()
     sums = {"loss": float(loss.detach()) * len(samples), "rawMae": 0., "actualMaskRatio": 0.}
+    if inputMode == "structureOnly":
+        sums["supervisedRatio"] = float(len(samples))
     for predicted, target in zip(predictions, targets):
         metrics = lossFunction.metrics(predicted.detach(), target)
         for key in ("rawMae", "actualMaskRatio"):
@@ -174,6 +213,8 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
         setSeed(int(config["seed"]))
         manifest = readJson(config["data"]["manifestPath"])
         statistics = readJson(config["data"]["statisticsPath"])
+        inputMode = config["model"].get("inputMode", "hAndS")
+        validateStatistics(statistics, inputMode)
         trainRecords, validationRecords = manifest["train"], manifest["validation"]
         expectedIds = sorted(record["materialId"] for record in trainRecords)
         if sorted(statistics["trainIds"]) != expectedIds:
@@ -250,6 +291,10 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
                 "device": str(context["device"]), "worldSize": context["worldSize"],
                 "parameters": sum(p.numel() for p in model.parameters()),
                 "trainableParameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
+                "inputMode": inputMode,
+                "irrepRmsFloor": getattr(unwrapModel(model), "irrepRmsFloor", 0.),
+                "moduleParameters": {name: sum(p.numel() for p in module.parameters())
+                                     for name, module in unwrapModel(model).named_children()},
                 "trainMaterials": len(trainRecords), "validationMaterials": len(validationRecords),
                 "precision": "float32", "testUsedForSelection": False,
             }, indent=2), encoding="utf-8")
@@ -276,7 +321,7 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
                 plan = fixedPlan(len(trainRecords), seed, world, rank, batchSize)
                 offset = progress["nextSampleOffset"] // batchSize
             optimizer.zero_grad(set_to_none=True)
-            windowSums = {"loss": 0.0, "actualMaskRatio": 0.0, "rawMae": 0.0}
+            windowSums = {}
             consumed = windowCount = windowAtoms = windowEdges = 0
             cuda = context["device"].type == "cuda"
             previousPeak = max(previousPeak, torch.cuda.max_memory_allocated()) if cuda else 0
@@ -303,7 +348,7 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
                     sums = trainBatch(model, samples, codec, statistics, lossFunction, config, epoch,
                                       batchCount * world / globalCount)
                 for key, value in sums.items():
-                    windowSums[key] += value
+                    windowSums[key] = windowSums.get(key, 0.) + value
                 windowAtoms += sum(len(item["atomicNumbers"]) for item in samples)
                 windowEdges += sum(item["edgeIndex"].shape[1] for item in samples)
                 if not updateNow:
@@ -339,7 +384,7 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
                             "system/stepPeakMemoryMiB": stepPeak,
                             "train/learningRate": optimizer.param_groups[0]["lr"],
                             "system/maxMemoryMiB": previousPeak / 2**20}, progress["globalStep"])
-                windowSums = {"loss": 0.0, "actualMaskRatio": 0.0, "rawMae": 0.0}
+                windowSums = {}
                 windowCount = windowAtoms = windowEdges = 0
                 if cuda:
                     torch.cuda.reset_peak_memory_stats()

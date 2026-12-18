@@ -36,14 +36,15 @@ def main():
     manifest = json.loads(Path(config["data"]["manifestPath"]).read_text())
     statistics = json.loads(Path(config["data"]["statisticsPath"]).read_text())
     record = manifest["train"][0]
-    sample = loadSample(record.get("cachePath") or record["sourcePath"])
+    sample = loadSample(record.get("cachePath") or record["sourcePath"],
+                        checkMask=config["model"].get("inputMode") != "structureOnly")
     started = time.monotonic()
     codec = SocCodec(device="cuda")
     modelConfig = dict(config["model"], preset=args.preset)
     model = ReconstructionModel(modelConfig).cuda().train()
     optimizer = createOptimizer(model, config["optimizer"])
     modelInput, target = prepareSample(sample, codec, statistics,
-        seed=config["seed"], epoch=0, maskRatio=config["data"]["maskRatio"])
+        seed=config["seed"], epoch=0, maskRatio=config["data"]["maskRatio"], inputMode=model.inputMode)
     torch.cuda.reset_peak_memory_stats()
     prediction = model(modelInput)["qPrediction"]
     lossFunction = ReconstructionLoss(codec)
@@ -60,7 +61,7 @@ def main():
     optimizer.step()
     torch.cuda.synchronize()
     report = {
-        "status": "passed", "preset": args.preset, "materialId": sample["materialId"],
+        "status": "passed", "preset": args.preset, "inputMode": model.inputMode, "materialId": sample["materialId"],
         "nodes": len(sample["atomicNumbers"]), "edges": sample["edgeIndex"].shape[1],
         "allSavedValidBlocksUsed": True, "hiddenWidth": model.hiddenIrreps.dim,
         "outputDimension": model.outputIrreps.dim,

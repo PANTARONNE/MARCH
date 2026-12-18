@@ -13,10 +13,17 @@ import torch.distributed as distributed
 from torch.nn.parallel import DistributedDataParallel
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from march.models.reconstructionModel import ReconstructionModel
+from march.optim.optimizerFactory import createOptimizer
+from march.training.configuration import loadConfig
 
 
-def makeInput(index, device):
+def makeInput(index, device, inputMode="hAndS"):
     generator = torch.Generator().manual_seed(100 + index)
+    if inputMode == "structureOnly":
+        vector = torch.randn(3, generator=generator)
+        return {"edgeIndex": torch.tensor([[0, 1, 0, 1], [0, 1, 1, 0]], device=device),
+                "edgeVec": torch.stack([torch.zeros(3), torch.zeros(3), vector, -vector]).to(device),
+                "atomicNumbers": torch.tensor([6, 8], device=device)}
     qH = torch.randn(4, 5832, generator=generator) * .2
     hidden = torch.tensor([False, True, False, False])
     qH[hidden] = 0
@@ -30,6 +37,8 @@ def makeInput(index, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--inputMode", choices=["hAndS", "structureOnly"], default="hAndS")
+    parser.add_argument("--seed", type=int, help="Override the initialization seed for a numerical stress test")
     parser.add_argument("--output", default="reports/cpuDdpConsistency.json")
     args = parser.parse_args()
     torch.set_num_threads(2)
@@ -41,24 +50,38 @@ def main():
         torch.cuda.set_device(device)
     distributed.init_process_group("nccl" if device.type == "cuda" else "gloo")
     try:
-        torch.manual_seed(42)
-        model = ReconstructionModel({"preset": "smoke"}).to(device)
-        serial = ReconstructionModel({"preset": "smoke"}).to(device) if rank == 0 else None
+        path = "pretrain_StoH" if args.inputMode == "structureOnly" else "pretrain_30"
+        experiment = loadConfig(Path(__file__).resolve().parents[1] / "configs" / f"{path}.yaml")
+        seed = args.seed if args.seed is not None else experiment["seed"]
+        torch.manual_seed(seed)
+        config = dict(experiment["model"], preset="smoke")
+        model = ReconstructionModel(config).to(device)
+        serial = ReconstructionModel(config).to(device) if rank == 0 else None
         if serial is not None:
             serial.load_state_dict(model.state_dict())
         ddp = DistributedDataParallel(model, device_ids=[localRank] if device.type == "cuda" else None,
                                        find_unused_parameters=True)
-        optimizer = torch.optim.Adam((p for p in ddp.parameters() if p.requires_grad), lr=5e-4)
-        serialOptimizer = torch.optim.Adam((p for p in serial.parameters() if p.requires_grad), lr=5e-4) if rank == 0 else None
+        optimizer = createOptimizer(ddp, experiment["optimizer"])
+        serialOptimizer = createOptimizer(serial, experiment["optimizer"]) if rank == 0 else None
+        # Each rank evaluates once per step, the serial reference worldSize
+        # times. Warm up both paths before comparing the optimized TorchScript
+        # kernels, without stepping Adam or retaining any warm-up gradients.
+        for _ in range(2):
+            for net in (ddp, serial):
+                if net is not None:
+                    warmup = net(makeInput(0, device, args.inputMode))["qPrediction"]
+                    warmup.square().mean().backward()
+                    net.zero_grad(set_to_none=True)
+                    del warmup
         errors = []
         for step in range(2):
             optimizer.zero_grad(set_to_none=True)
-            output = ddp(makeInput(rank + step * worldSize, device))["qPrediction"]
+            output = ddp(makeInput(rank + step * worldSize, device, args.inputMode))["qPrediction"]
             output.square().mean().backward()
             if rank == 0:
                 serialOptimizer.zero_grad(set_to_none=True)
                 for material in range(worldSize):
-                    expected = serial(makeInput(material + step * worldSize, device))["qPrediction"]
+                    expected = serial(makeInput(material + step * worldSize, device, args.inputMode))["qPrediction"]
                     (expected.square().mean() / worldSize).backward()
                 maximum = 0.0
                 for (name, parameter), (otherName, expectedParameter) in zip(model.named_parameters(), serial.named_parameters()):
@@ -66,18 +89,20 @@ def main():
                     assert (parameter.grad is None) == (expectedParameter.grad is None), name
                     if parameter.grad is not None:
                         torch.testing.assert_close(parameter.grad, expectedParameter.grad,
-                                                   rtol=4e-4, atol=2e-6, msg=name)
+                                                   rtol=4e-4, atol=2e-6,
+                                                   msg=lambda detail: f"Step {step}, {name}: {detail}")
                         maximum = max(maximum, float((parameter.grad - expectedParameter.grad).abs().max()))
                 errors.append(maximum)
             optimizer.step()
             if rank == 0:
                 serialOptimizer.step()
                 for (name, parameter), (_, expectedParameter) in zip(model.named_parameters(), serial.named_parameters()):
-                    torch.testing.assert_close(parameter, expectedParameter, rtol=3e-4, atol=2e-5, msg=name)
+                    torch.testing.assert_close(parameter, expectedParameter, rtol=3e-4, atol=2e-5,
+                                               msg=lambda detail: f"Step {step}, {name}: {detail}")
             distributed.barrier()
         if rank == 0:
-            result = {"passed": True, "device": args.device, "worldSize": worldSize,
-                      "optimizerSteps": 2, "maximumGradientErrors": errors,
+            result = {"passed": True, "device": args.device, "worldSize": worldSize, "inputMode": args.inputMode,
+                      "seed": seed, "optimizerSteps": 2, "maximumGradientErrors": errors,
                       "scope": "full four-layer SOC model including TraceGrad versus serial material averaging"}
             path = Path(args.output)
             path.parent.mkdir(parents=True, exist_ok=True)

@@ -5,6 +5,29 @@ from e3nn import o3
 from torch_scatter import scatter
 
 
+def poolOnsite(modelInput, edgeFeatures):
+    source, target = modelInput["edgeIndex"]
+    onsite = (source == target) & (modelInput["edgeVec"].square().sum(-1) < 1e-10)
+    return scatter(edgeFeatures[onsite], source[onsite], dim=0,
+                   dim_size=modelInput["atomicNumbers"].numel(), reduce="mean")
+
+
+class GeometryInputEncoder(nn.Module):
+    """Reuse the initialized geometric layers without retaining H/S parameters."""
+    def __init__(self, encoder):
+        super().__init__()
+        self.elements = encoder.elements
+        self.geometryProjection = encoder.geometryProjection
+        self.metadataProjection = o3.Linear("32x0e", encoder.hiddenIrreps, biases=True)
+
+    def forward(self, modelInput, edgeSh):
+        source, target = modelInput["edgeIndex"]
+        atomic = self.elements(modelInput["atomicNumbers"])
+        metadata = torch.cat((atomic[source], atomic[target]), dim=-1)
+        edges = self.metadataProjection(metadata) + self.geometryProjection(edgeSh)
+        return poolOnsite(modelInput, edges), edges
+
+
 class InputEncoder(nn.Module):
     def __init__(self, inputIrreps, hiddenIrreps, fullMultiplicity=2):
         super().__init__()
@@ -50,9 +73,6 @@ class InputEncoder(nn.Module):
         shellSupport = torch.einsum("ia,eij,jb->eab", self.shellPooling, orbitalSupport, self.shellPooling).flatten(1)
         metadata = torch.cat((atomic[source], atomic[target], hidden.to(qH.dtype)[:, None], shellSupport), dim=-1)
         edgeFeatures = electronic + self.metadataProjection(metadata) + self.geometryProjection(edgeSh)
-        onsite = (source == target) & (modelInput["edgeVec"].square().sum(-1) < 1e-10)
         # The full-type product is evaluated before onsite pooling, so all J
         # remain observable even when the displacement spherical harmonics vanish.
-        nodeFeatures = scatter(edgeFeatures[onsite], source[onsite], dim=0,
-                               dim_size=atoms.numel(), reduce="mean")
-        return nodeFeatures, edgeFeatures
+        return poolOnsite(modelInput, edgeFeatures), edgeFeatures

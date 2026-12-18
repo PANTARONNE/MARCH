@@ -7,11 +7,14 @@ data:
   sourceRoot: /mnt/hamData/Materials_HAM_SOC_DATABASE
   cacheRoot: /srv/cache/wzy/HAM_SOC_DATABASE/pretrain
   manifestPath: runs/dataPreparation/manifest.json
-  statisticsPath: runs/dataPreparation/statistics.json
+  statisticsPath: runs/dataPreparation/statistics_HtoH.json
+  trainCount: 13600
+  validationCount: 1690
+  testCount: 1690
 logging:
   mode: offline
 training:
-  numworkers: 2
+  numWorkers: 2
   perDeviceBatchSize: 3
   gradientAccumulation: 2
   ncclTimeoutMinutes: 60

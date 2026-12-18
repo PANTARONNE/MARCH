@@ -12,6 +12,27 @@ data:
   testCount: 1700
   maskRatio: 0.30
   validationMaskSeed: 12026
+  excludedMaterialIds:
+    # IDs absent from the current Materials Project database.
+    - mp-1008394
+    - mp-1066856
+    - mp-1178379
+    - mp-1181754
+    - mp-1189600
+    - mp-1237867
+    - mp-2288624
+    - mp-2422872
+    - mp-556667
+    - mp-562364
+    - mp-625242
+    # Deprecated Materials Project IDs.
+    - mp-1029719
+    - mp-1219986
+    - mp-28281
+    - mp-31172
+    - mp-33333
+    - mp-34127
+    - mp-555678
 
 model:
   preset: main

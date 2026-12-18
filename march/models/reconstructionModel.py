@@ -4,8 +4,26 @@ from torch import nn
 from e3nn import o3
 from march.codec import SocCodec
 from march.heads import ReconstructionHead
-from .inputEncoder import InputEncoder
+from .inputEncoder import GeometryInputEncoder, InputEncoder
 from .backbone import NextHamBackbone
+
+
+irrepPowerFloor = torch.finfo(torch.float32).eps
+
+
+def guardNearZeroIrreps(norm, inputs):
+    """Prevent FP32 cancellation residuals from growing under repeated normalization."""
+    features, = inputs
+    parts = []
+    for (_, irrep), region in zip(norm.irreps, norm.irreps.slices()):
+        field = features[:, region]
+        if irrep.l:
+            # Match the layer's reduction over copies and magnetic components.
+            # A decision per component would break rotational equivariance.
+            power = field.detach().square().mean(dim=-1, keepdim=True)
+            field = field.masked_fill(power < irrepPowerFloor, 0.)
+        parts.append(field)
+    return torch.cat(parts, dim=-1),
 
 
 def hiddenRepresentation(width):
@@ -17,6 +35,8 @@ def hiddenRepresentation(width):
 
 
 class ReconstructionModel(nn.Module):
+    # PyTorch stores this in state_dict metadata, including after a resumed run.
+    _version = 2
     allowedInputs = frozenset(("qH", "qS", "hiddenMask", "support", "edgeIndex",
                               "edgeVec", "atomicNumbers"))
 
@@ -24,6 +44,9 @@ class ReconstructionModel(nn.Module):
         super().__init__()
         config = config or {}
         config = config.get("model", config)
+        self.inputMode = config.get("inputMode", "hAndS")
+        if self.inputMode not in ("hAndS", "sOnly", "structureOnly"):
+            raise ValueError(f"Unknown inputMode: {self.inputMode}")
         width = config.get("preset", config.get("width", "main"))
         if not config.get("traceGrad", True):
             raise ValueError("This pretraining preset requires TraceGrad; replace the backbone for an ablation")
@@ -42,6 +65,36 @@ class ReconstructionModel(nn.Module):
         self.contextMerge = o3.Linear(self.hiddenIrreps + self.hiddenIrreps + self.hiddenIrreps, self.hiddenIrreps)
         self.head = ReconstructionHead(
             self.hiddenIrreps, self.outputIrreps, config.get("headMultiplicity", 1 if smoke else 2))
+        # Swap only after building every shared layer, preserving the original
+        # initialization RNG sequence for paired runs and old H/S checkpoints.
+        if self.inputMode == "structureOnly":
+            self.allowedInputs = frozenset(("edgeIndex", "edgeVec", "atomicNumbers"))
+            self.inputEncoder = GeometryInputEncoder(self.inputEncoder)
+        self._normGuards = []
+        self._setNormGuards(True)
+
+    def _setNormGuards(self, enabled):
+        if enabled == bool(self._normGuards):
+            return
+        if enabled:
+            for block in self.backbone.blocks:
+                for norm in (block.norm_1, block.norm_edge, block.norm_2):
+                    self._normGuards.append(norm.register_forward_pre_hook(guardNearZeroIrreps))
+        else:
+            for handle in self._normGuards:
+                handle.remove()
+            self._normGuards.clear()
+
+    @property
+    def irrepRmsFloor(self):
+        return irrepPowerFloor ** .5 if self._normGuards else 0.
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args, **kwargs):
+        # Historical H/S runs must retain their original numerics on both
+        # evaluation and resume. Preserve their version when saving again.
+        self._version = local_metadata.get("version", 2 if self.inputMode == "structureOnly" else 1)
+        self._setNormGuards(self._version >= 2)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args, **kwargs)
 
     @torch.enable_grad()
     def encode(self, modelInput):

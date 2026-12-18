@@ -31,8 +31,8 @@ class ReconstructionLoss(nn.Module):
         super().__init__()
         self.codec = codec
 
-    def projectPrediction(self, prediction, target):
-        """Denormalize, official inverse, project in raw matrix space, re-encode."""
+    def projectRaw(self, prediction, target):
+        """Denormalize, official inverse and project in raw matrix space."""
         raw = self.codec.decode(prediction * target["qScale"])
         raw = raw * target["support"]
         duplicateGroup = target["duplicateGroup"]
@@ -40,7 +40,10 @@ class ReconstructionLoss(nn.Module):
         sums = torch.zeros_like(raw).index_add(0, duplicateGroup, raw)
         counts = torch.bincount(duplicateGroup, minlength=len(raw)).clamp_min(1)
         raw = (sums / counts[:, None, None])[duplicateGroup]
-        raw = .5 * (raw + raw[target["reverseIndex"]].mH)
+        return .5 * (raw + raw[target["reverseIndex"]].mH)
+
+    def projectPrediction(self, prediction, target):
+        raw = self.projectRaw(prediction, target)
         return raw, self.codec.encode(raw)
 
     def forward(self, prediction, target):
@@ -57,8 +60,8 @@ class ReconstructionLoss(nn.Module):
                                 target["lossOrbit"], target["onsiteMask"])
 
     @torch.no_grad()
-    def metrics(self, prediction, target):
-        raw, _ = self.projectPrediction(prediction, target)
+    def metrics(self, prediction, target, *, paired=None):
+        raw = self.projectRaw(prediction, target)
         errors = (raw - target["hamiltonian"]).abs()
         selected = target["hiddenMask"][:, None, None] & target["support"]
         result = {"rawMae": errors[selected].mean().item(),
@@ -66,6 +69,15 @@ class ReconstructionLoss(nn.Module):
         for onsite, name in ((True, "onsiteMae"), (False, "offsiteMae")):
             mask = selected & (target["onsiteMask"] == onsite)[:, None, None]
             result[name] = errors[mask].mean().item() if mask.any() else 0.0
+        if paired is not None:
+            # StoH predicts in the all-block gauge. Estimate its visible-block
+            # shift from the prediction alone, using the same V as H -> H.
+            hidden, overlap, hiddenTarget = paired
+            visibleS = overlap[~hidden]
+            shift = (visibleS.conj() * raw[~hidden]).real.sum() / visibleS.abs().square().sum()
+            difference = raw[hidden] - shift * overlap[hidden] - hiddenTarget
+            result["pairedRawMae"] = difference.abs()[target["support"][hidden]].mean().item()
+            result["pairedActualMaskRatio"] = hidden.float().mean().item()
         return result
 
 

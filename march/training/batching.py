@@ -30,7 +30,7 @@ def sizeIndex(dataConfig, records, split="train"):
             raise ValueError(f"Invalid crystal sizes in {path}")
     sizes = []
     for record in records:
-        sample = loadSample(record.get("cachePath") or record["sourcePath"])
+        sample = loadSample(record.get("cachePath") or record["sourcePath"], checkMask=False)
         if sample["materialId"] != record["materialId"]:
             raise ValueError(f"Material ID mismatch for {record['materialId']}")
         sizes.append((len(sample["atomicNumbers"]), sample["edgeIndex"].shape[1]))
