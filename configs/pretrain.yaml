@@ -1,12 +1,12 @@
 seed: 2026
 runName: marchPretrain
-outputDir: runs/pretrain
+outputDir: runs/pretrain_scalar
 
 data:
   sourceRoot: /mnt/y/Materials_HAM_SOC_DATABASE
   cacheRoot: /home/wang_zy/.cache/MARCH/pretrain
   manifestPath: runs/preparation/manifest.json
-  statisticsPath: runs/preparation/statistics.json
+  statisticsPath: runs/preparation/statistics_scalar_HtoH.json
   trainCount: 13598
   validationCount: 1700
   testCount: 1700
@@ -35,6 +35,7 @@ data:
     - mp-555678
 
 model:
+  representation: spinScalar
   preset: main
   layers: 4
   attentionHeads: 4

@@ -1,4 +1,4 @@
-"""Equivariant H/S and geometric context, including onsite J=5..7."""
+"""Equivariant H/S and geometric context, including high-degree onsite features."""
 import torch
 from torch import nn
 from e3nn import o3
@@ -69,7 +69,7 @@ class InputEncoder(nn.Module):
         atomic = self.elements(atoms)
         # Encode radial-shell support explicitly. A total orbital count cannot
         # distinguish equal-sized bases with different angular momenta.
-        orbitalSupport = modelInput["support"].to(qH.dtype).reshape(-1, 2, 27, 2, 27).mean(dim=(1, 3))
+        orbitalSupport = modelInput["support"][:, :27, :27].to(qH.dtype)
         shellSupport = torch.einsum("ia,eij,jb->eab", self.shellPooling, orbitalSupport, self.shellPooling).flatten(1)
         metadata = torch.cat((atomic[source], atomic[target], hidden.to(qH.dtype)[:, None], shellSupport), dim=-1)
         edgeFeatures = electronic + self.metadataProjection(metadata) + self.geometryProjection(edgeSh)

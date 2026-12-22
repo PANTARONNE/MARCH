@@ -60,11 +60,11 @@ def main():
         device = torch.device("cuda", 0)
         setSeed(config["seed"])
         model = ReconstructionModel(config["model"]).to(device).train()
-        codec = SocCodec(device=device, dtype=torch.float32)
+        codec = SocCodec(device=device, representation=model.representation)
         criterion = ReconstructionLoss(codec)
         optimizer = createOptimizer(model, config["optimizer"])
         statistics = readJson(config["data"]["statisticsPath"])
-        dataset = RecordDataset(records)
+        dataset = RecordDataset(records, model.representation)
     for label, indices in probeBatches(plan, sizes):
         row = {"case": label, "crystals": [records[i]["materialId"] for i in indices],
                "atoms": sum(sizes[i][0] for i in indices), "edges": sum(sizes[i][1] for i in indices)}

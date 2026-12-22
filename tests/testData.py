@@ -14,7 +14,7 @@ from march.data.discovery import buildManifest
 @pytest.fixture(scope="module")
 def codec():
     torch.set_num_threads(2)
-    return SocCodec()
+    return SocCodec(representation="fullSOC")
 
 
 def makeSample(materialId="mp-101"):
@@ -180,7 +180,7 @@ def testParallelPreparationMatchesSerial(tmp_path):
     cache = tmp_path / "cache"
     data = dict(sourceRoot=str(tmp_path), sourceIds=sources, cacheRoot=str(cache),
                 manifestPath=str(tmp_path / "manifest.json"), trainCount=2, validationCount=0, testCount=0)
-    config = {"seed": 2026, "data": data}
+    config = {"seed": 2026, "data": data, "model": {"representation": "fullSOC"}}
     serial = prepareData(config)
     audit = (tmp_path / "preparationAudit.json").read_text()
     (cache / "mp-1.pt").unlink()
@@ -195,7 +195,7 @@ def testParallelPreparationMatchesSerial(tmp_path):
 
 @pytest.mark.skipif(not os.getenv("MARCH_SMOKE_SOURCE"), reason="Explicit real-data opt-in")
 def testRealSource(codec):
-    sample = loadSample(Path(os.environ["MARCH_SMOKE_SOURCE"]))
+    sample = loadSample(Path(os.environ["MARCH_SMOKE_SOURCE"]), representation="fullSOC")
     assert sample["hamiltonian"].shape[-2:] == (54, 54)
     inputs, target = prepareSample(sample, codec, fitStatistics([sample], codec))
     assert torch.isfinite(inputs["qH"]).all()

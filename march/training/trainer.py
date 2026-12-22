@@ -24,8 +24,9 @@ from march.training.checkpoints import readCheckpoint, saveCheckpoint, restoreRa
 
 
 class RecordDataset(Dataset):
-    def __init__(self, records):
+    def __init__(self, records, representation=None):
         self.records = records
+        self.representation = representation
 
     def __len__(self):
         return len(self.records)
@@ -33,12 +34,16 @@ class RecordDataset(Dataset):
     def __getitem__(self, index):
         record = self.records[index]
         # Admission has already run. prepareSample selects the task's reference.
-        return loadSample(record.get("cachePath") or record["sourcePath"], checkMask=False)
+        sample = loadSample(record.get("cachePath") or record["sourcePath"], checkMask=False,
+                            representation=self.representation)
+        if sample["materialId"] != record["materialId"]:
+            raise ValueError(f"Material ID mismatch for {record['materialId']}")
+        return sample
 
 
-def makeLoader(records, config, batchSize=1, *, batches=None):
+def makeLoader(records, config, batchSize=1, *, batches=None, representation=None):
     batching = {"batch_size": batchSize} if batches is None else {"batch_sampler": batches}
-    return DataLoader(RecordDataset(records), **batching,
+    return DataLoader(RecordDataset(records, representation), **batching,
                       num_workers=int(config.get("numWorkers", 0)), collate_fn=list,
                       generator=torch.Generator().manual_seed(0))
 
@@ -89,7 +94,7 @@ def evaluationLoader(records, config, context, split="validation"):
         seed = int(config["data"]["validationMaskSeed"])
         # The shard already belongs to this rank. A local plan retains every tail.
         batches = localEvaluationBatches(sizes[shard], limits, seed)
-    return makeLoader(records[shard], training, batches=batches)
+    return makeLoader(records[shard], training, batches=batches, representation=config["model"]["representation"])
 
 
 def forwardBatch(model, samples, codec, statistics, seed, epoch, maskRatio, inputMode="hAndS"):
@@ -113,7 +118,7 @@ def evaluate(model, records, codec, statistics, lossFunction, config, context, *
     model = unwrapModel(model)
     model.eval()
     inputMode = config["model"].get("inputMode", "hAndS")
-    validateStatistics(statistics, inputMode)
+    validateStatistics(statistics, inputMode, config["model"]["representation"])
     structureOnly = inputMode == "structureOnly"
     ratio = float(config["data"]["maskRatio"])
     if loader is None:
@@ -209,12 +214,19 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
         if type(batchSize) is not int or batchSize < 1:
             raise ValueError("perDeviceBatchSize must be a positive integer")
         if config["training"].get("precision", "float32") != "float32":
-            raise ValueError("Initial SOC/TraceGrad training is validated in float32 only")
+            raise ValueError("TraceGrad training is validated in float32 only")
         setSeed(int(config["seed"]))
+        representation = config["model"]["representation"]
+        checkpoint = readCheckpoint(resumePath) if resumePath else None
+        if checkpoint and checkpoint["config"]["model"]["representation"] != representation:
+            raise ValueError("Cannot resume across Hamiltonian representations")
         manifest = readJson(config["data"]["manifestPath"])
         statistics = readJson(config["data"]["statisticsPath"])
         inputMode = config["model"].get("inputMode", "hAndS")
-        validateStatistics(statistics, inputMode)
+        validateStatistics(statistics, inputMode, representation)
+        if inputMode != "structureOnly" and "statisticsMaskRatio" in config["data"]:
+            if statistics.get("maskRatio") != config["data"]["statisticsMaskRatio"]:
+                raise ValueError("Frozen statistics mask ratio differs from statisticsMaskRatio")
         trainRecords, validationRecords = manifest["train"], manifest["validation"]
         expectedIds = sorted(record["materialId"] for record in trainRecords)
         if sorted(statistics["trainIds"]) != expectedIds:
@@ -229,12 +241,11 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
         limits = batchLimits(training)
         sizes = sharedSizes(trainRecords, config, context, limits, "train") if limits else None
         validationLoader = evaluationLoader(validationRecords, config, context)
-        codec = SocCodec(device=context["device"], dtype=torch.float32)
+        codec = SocCodec(device=context["device"], representation=representation)
         model = ReconstructionModel(config["model"]).to(context["device"])
         optimizer = createOptimizer(model, config["optimizer"])
         scheduler = createScheduler(optimizer, config["scheduler"], config["training"]["epochs"], config["seed"])
         progress = {"epoch": 0, "nextSampleOffset": 0, "globalStep": 0, "bestValidationLoss": math.inf}
-        checkpoint = readCheckpoint(resumePath) if resumePath else None
         if switchToDynamic:
             if not checkpoint or not limits or batchLimits(checkpoint["config"]["training"]):
                 raise ValueError("--switchToDynamic requires a fixed-batch checkpoint and dynamic limits")
@@ -291,7 +302,7 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
                 "device": str(context["device"]), "worldSize": context["worldSize"],
                 "parameters": sum(p.numel() for p in model.parameters()),
                 "trainableParameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
-                "inputMode": inputMode,
+                "inputMode": inputMode, "representation": representation,
                 "irrepRmsFloor": getattr(unwrapModel(model), "irrepRmsFloor", 0.),
                 "moduleParameters": {name: sum(p.numel() for p in module.parameters())
                                      for name, module in unwrapModel(model).named_children()},
@@ -328,7 +339,7 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
             if cuda:
                 torch.cuda.reset_peak_memory_stats()
             windowStarted = time.monotonic()
-            loader = makeLoader(trainRecords, training, batches=plan.batches[offset:])
+            loader = makeLoader(trainRecords, training, batches=plan.batches[offset:], representation=representation)
             for index, samples in enumerate(loader, offset):
                 if limits:
                     for i, sample in zip(plan.batches[index], samples):

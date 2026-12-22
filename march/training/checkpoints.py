@@ -25,7 +25,10 @@ def restoreRandomState(state):
 
 def readCheckpoint(path):
     # Only resume checkpoints generated locally by MARCH, never untrusted downloaded pickle files.
-    return torch.load(str(path), map_location="cpu", weights_only=False)
+    checkpoint = torch.load(str(path), map_location="cpu", weights_only=False)
+    if "model" in checkpoint["config"]:
+        checkpoint["config"]["model"].setdefault("representation", "fullSOC")
+    return checkpoint
 
 
 def saveCheckpoint(path, model, optimizer, scheduler, progress, config, statistics,

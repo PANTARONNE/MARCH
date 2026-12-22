@@ -1,4 +1,4 @@
-"""Replaceable complete-SOC prediction head."""
+"""Replaceable Hamiltonian prediction head."""
 from torch import nn
 from e3nn import o3
 
@@ -17,7 +17,7 @@ class ReconstructionHead(nn.Module):
         reachable = {out for _, left in self.productIrreps for _, right in self.productIrreps for out in left * right}
         absent = [str(ir) for _, ir in self.outputIrreps if ir not in reachable]
         if absent:
-            raise ValueError(f"Prediction head cannot reach SOC irreps: {absent}")
+            raise ValueError(f"Prediction head cannot reach output irreps: {absent}")
 
     def forward(self, edgeFeatures):
         return self.directProjection(edgeFeatures) + self.product(

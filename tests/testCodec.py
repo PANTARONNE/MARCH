@@ -16,7 +16,7 @@ def transformCoefficients(coefficients, irreps, rotation):
 
 
 def testRoundTripAndMetadata():
-    codec = SocCodec()
+    codec = SocCodec(representation="fullSOC")
     torch.manual_seed(2026)
     raw = torch.randn(2, 54, 54, dtype=torch.complex64)
     q = codec.encode(raw)
@@ -36,7 +36,7 @@ def testRoundTripAndMetadata():
 
 
 def testShellSupportAndPacking():
-    codec = SocCodec()
+    codec = SocCodec(representation="fullSOC")
     support = torch.zeros(2, 54, 54, dtype=torch.bool)
     a, b = 4, 8
     left, right = codec.shellSlices[a], codec.shellSlices[b]
@@ -57,7 +57,7 @@ def testShellSupportAndPacking():
 @pytest.mark.parametrize("inversion", [False, True])
 def testOfficialJointRotation(inversion):
     torch.manual_seed(27)
-    codec = SocCodec(dtype=torch.float64)
+    codec = SocCodec(representation="fullSOC", dtype=torch.float64)
     raw = torch.randn(2, 54, 54, dtype=torch.complex128)
     rotation = -torch.eye(3, dtype=torch.float64) if inversion else o3.rand_matrix(dtype=torch.float64)
     expected = transformCoefficients(codec.encode(raw), codec.irreps, rotation)
@@ -67,7 +67,7 @@ def testOfficialJointRotation(inversion):
 
 def testHermitianProjectionCovariance():
     torch.manual_seed(19)
-    codec = SocCodec()
+    codec = SocCodec(representation="fullSOC")
     raw = torch.randn(2, 54, 54, dtype=torch.complex64)
     pair = 0.5 * (raw[0] + raw[1].mH)
     projected = torch.stack((pair, pair.mH))
@@ -79,7 +79,7 @@ def testHermitianProjectionCovariance():
 
 @pytest.mark.parametrize("shellPair", [(0, 1), (4, 5), (6, 8), (8, 8)])
 def testMetadataMatchesOfficialCoefficientLocations(shellPair):
-    codec = SocCodec()
+    codec = SocCodec(representation="fullSOC")
     a, b = shellPair
     support = torch.zeros(1, 54, 54, dtype=torch.bool)
     left, right = codec.shellSlices[a], codec.shellSlices[b]
@@ -97,7 +97,7 @@ def testMetadataMatchesOfficialCoefficientLocations(shellPair):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
 def testGpuCodecRoundTripAndGradient():
-    codec = SocCodec(device="cuda")
+    codec = SocCodec(representation="fullSOC", device="cuda")
     raw = torch.randn(2, 54, 54, device="cuda", dtype=torch.complex64, requires_grad=True)
     coefficients = codec.encode(raw)
     restored = codec.decode(coefficients)

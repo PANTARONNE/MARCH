@@ -9,15 +9,16 @@ from march.heads import ReconstructionHead
 from testCodec import transformCoefficients
 
 
-def makeInput(device="cpu"):
-    codec = SocCodec(device=device)
-    raw = torch.randn(4, 54, 54, dtype=torch.complex64, device=device)
+def makeInput(device="cpu", representation="fullSOC"):
+    codec = SocCodec(representation=representation, device=device)
+    n = codec.matrixSize
+    raw = torch.randn(4, n, n, dtype=codec.backend.dtype, device=device)
     hidden = torch.tensor([False, False, True, True], device=device)
     qH = codec.encode(raw)
     qH[hidden] = 0
     return {"qH": qH, "qS": codec.encode(torch.randn_like(raw)),
             "hiddenMask": hidden,
-            "support": torch.ones((4, 54, 54), device=device, dtype=torch.bool),
+            "support": torch.ones((4, n, n), device=device, dtype=torch.bool),
             "edgeIndex": torch.tensor([[0, 1, 0, 1], [0, 1, 1, 0]], device=device),
             "edgeVec": torch.tensor([[0., 0., 0.], [0., 0., 0.], [1., .3, -.2], [-1., -.3, .2]], device=device),
             "atomicNumbers": torch.tensor([26, 8], device=device)}
@@ -25,7 +26,7 @@ def makeInput(device="cpu"):
 
 def testOnsiteHighDegreeInputAndOutput():
     torch.manual_seed(4)
-    codec = SocCodec()
+    codec = SocCodec(representation="fullSOC")
     hidden = hiddenRepresentation("smoke")
     encoder = InputEncoder(codec.irreps, hidden, fullMultiplicity=1)
     sample = makeInput()
@@ -47,20 +48,20 @@ def testOnsiteHighDegreeInputAndOutput():
             assert gradient.abs().sum() > 0
 
 
-@pytest.fixture(scope="module")
-def smokeModel():
+@pytest.fixture(scope="module", params=["fullSOC", "spinScalar"])
+def smokeModel(request):
     torch.manual_seed(17)
-    return ReconstructionModel({"preset": "smoke"}).eval()
+    return ReconstructionModel({"representation": request.param, "preset": "smoke"}).eval()
 
 
 def testFourBlocksTraceGradAndIsolation(smokeModel):
     assert len(smokeModel.backbone.blocks) == 4
     assert len(smokeModel.backbone.traceGrad) == 3
     assert smokeModel.hiddenIrreps.dim == 98
-    sample = makeInput()
+    sample = makeInput(representation=smokeModel.representation)
     with torch.no_grad():
         output = smokeModel(sample)
-    assert output["qPrediction"].shape == (4, 5832)
+    assert output["qPrediction"].shape == (4, smokeModel.outputIrreps.dim)
     assert torch.isfinite(output["qPrediction"]).all()
     with pytest.raises(ValueError, match="isolation"):
         smokeModel(dict(sample, targetH=torch.zeros(1)))
@@ -72,7 +73,7 @@ def testFourBlocksTraceGradAndIsolation(smokeModel):
 
 @pytest.mark.parametrize("inversion", [False, True])
 def testModelEquivariance(smokeModel, inversion):
-    sample = makeInput()
+    sample = makeInput(representation=smokeModel.representation)
     rotation = -torch.eye(3) if inversion else o3.rand_matrix()
     transformed = dict(sample)
     transformed["qH"] = transformCoefficients(sample["qH"], smokeModel.outputIrreps, rotation)
@@ -85,7 +86,7 @@ def testModelEquivariance(smokeModel, inversion):
 
 
 def testAtomPermutation(smokeModel):
-    sample = makeInput()
+    sample = makeInput(representation=smokeModel.representation)
     shuffled = dict(sample)
     shuffled["atomicNumbers"] = sample["atomicNumbers"].flip(0)
     shuffled["edgeIndex"] = 1 - sample["edgeIndex"]
@@ -98,7 +99,7 @@ def testFrozenEncoderKeepsFeatureDerivatives(smokeModel):
     try:
         smokeModel.requires_grad_(False)
         with torch.no_grad():
-            output = smokeModel(makeInput())
+            output = smokeModel(makeInput(representation=smokeModel.representation))
         assert torch.isfinite(output["qPrediction"]).all()
     finally:
         # Restore exactly the trainable subset, including frozen upstream branches.
@@ -109,7 +110,7 @@ def testFrozenEncoderKeepsFeatureDerivatives(smokeModel):
 
 
 def testFinalNodeUpdateReceivesReconstructionGradient(smokeModel):
-    sample = makeInput()
+    sample = makeInput(representation=smokeModel.representation)
     prediction = smokeModel(sample)["qPrediction"]
     parameters = [p for p in smokeModel.backbone.blocks[-1].ffn.parameters() if p.requires_grad]
     gradients = torch.autograd.grad(prediction.square().mean(), parameters, allow_unused=True)
@@ -117,7 +118,7 @@ def testFinalNodeUpdateReceivesReconstructionGradient(smokeModel):
     assert all(g is None or torch.isfinite(g).all() for g in gradients)
 
 def testOrbitalSupportAndMaskMetadataAreEvenScalars():
-    codec = SocCodec()
+    codec = SocCodec(representation="fullSOC")
     hidden = hiddenRepresentation("smoke")
     encoder = InputEncoder(codec.irreps, hidden, fullMultiplicity=1)
     sample = makeInput()
@@ -149,10 +150,10 @@ def testDisconnectedCrystalBatch(smokeModel):
     from testLoss import makeTarget
 
     torch.manual_seed(19)
-    first = makeInput()
+    first = makeInput(representation=smokeModel.representation)
     second = {key: (value[:, :1] if key == "edgeIndex" else value[:1])
-              for key, value in makeInput().items()}
-    codec = SocCodec()
+              for key, value in makeInput(representation=smokeModel.representation).items()}
+    codec = SocCodec(representation=smokeModel.representation)
     objective = ReconstructionLoss(codec)
     targets = [makeTarget(codec, edges=count) for count in (4, 1)]
     targets[0]["reverseIndex"] = torch.tensor([0, 1, 3, 2])

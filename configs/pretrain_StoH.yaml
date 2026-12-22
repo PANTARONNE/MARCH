@@ -1,10 +1,10 @@
 extends: pretrain_30.yaml
 
 runName: marchPretrainStoH
-outputDir: runs/pretrain_StoH
+outputDir: runs/pretrain_StoH_scalar
 
 data:
-  statisticsPath: runs/dataPreparation/statistics_StoH.json
+  statisticsPath: runs/dataPreparation/statistics_scalar_StoH.json
 
 model:
   inputMode: structureOnly

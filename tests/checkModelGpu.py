@@ -37,9 +37,10 @@ def main():
     statistics = json.loads(Path(config["data"]["statisticsPath"]).read_text())
     record = manifest["train"][0]
     sample = loadSample(record.get("cachePath") or record["sourcePath"],
-                        checkMask=config["model"].get("inputMode") != "structureOnly")
+                        checkMask=config["model"].get("inputMode") != "structureOnly",
+                        representation=config["model"]["representation"])
     started = time.monotonic()
-    codec = SocCodec(device="cuda")
+    codec = SocCodec(device="cuda", representation=config["model"]["representation"])
     modelConfig = dict(config["model"], preset=args.preset)
     model = ReconstructionModel(modelConfig).cuda().train()
     optimizer = createOptimizer(model, config["optimizer"])

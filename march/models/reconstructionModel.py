@@ -52,7 +52,8 @@ class ReconstructionModel(nn.Module):
             raise ValueError("This pretraining preset requires TraceGrad; replace the backbone for an ablation")
         smoke = width == "smoke"
         self.hiddenIrreps = hiddenRepresentation(width)
-        codec = SocCodec()
+        self.representation = config.get("representation", "spinScalar")
+        codec = SocCodec(representation=self.representation)
         self.outputIrreps = codec.irreps
         self.inputEncoder = InputEncoder(
             self.outputIrreps, self.hiddenIrreps, config.get("fullMultiplicity", 1 if smoke else 2))

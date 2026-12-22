@@ -38,11 +38,11 @@ def stableSeed(materialId, seed, epoch=0, attempt=0):
 def auditSupport(support):
     """A valid shell is complete in m and identical in both spin sectors."""
     support = support.bool()
-    if support.ndim != 3 or tuple(support.shape[1:]) != (54, 54):
-        raise ValueError("Expected support [E,54,54]")
+    if support.ndim != 3 or tuple(support.shape[1:]) not in ((27, 27), (54, 54)):
+        raise ValueError("Expected spatial or spin-major orbital support")
     spatial = support[:, :27, :27]
-    if not all(torch.equal(spatial, support[:, i:i+27, j:j+27])
-               for i in (0, 27) for j in (0, 27)):
+    if support.size(1) == 54 and not all(torch.equal(spatial, support[:, i:i+27, j:j+27])
+                                        for i, j in ((0, 27), (27, 0), (27, 27))):
         raise ValueError("Orbital support differs across spin sectors")
     for a in range(9):
         for b in range(9):

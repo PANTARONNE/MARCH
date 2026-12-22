@@ -79,6 +79,7 @@ def patchToyModel(monkeypatch):
 
 def toyRun(tmp_path, count):
     config = loadConfig("configs/pretrain.yaml")
+    config["model"]["representation"] = "fullSOC"
     records = []
     for i in range(count + 1):
         name = f"mp-{i}"

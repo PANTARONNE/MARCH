@@ -23,24 +23,25 @@ def testHierarchyAveragesIrrepsThenMembersOrbitsAndTypes():
 @pytest.fixture(scope="module")
 def codec():
     torch.set_num_threads(2)
-    return SocCodec()
+    return SocCodec(representation="fullSOC")
 
 
 def makeTarget(codec, edges=2, padded=False):
-    support = torch.ones(edges, 54, 54, dtype=torch.bool)
+    n = codec.matrixSize
+    support = torch.ones(edges, n, n, dtype=torch.bool)
     if padded:
         support.zero_()
         for left in (0, 27):
             for right in (0, 27):
                 support[:, left, right] = True
-    raw = torch.zeros(edges, 54, 54, dtype=torch.complex64)
+    raw = torch.zeros(edges, n, n, dtype=codec.backend.dtype)
     return dict(support=support, reverseIndex=torch.tensor([1, 0]),
                 duplicateGroup=torch.arange(edges),
                 lossOrbit=torch.zeros(edges, dtype=torch.long),
                 onsiteMask=torch.zeros(edges, dtype=torch.bool),
                 hiddenMask=torch.ones(edges, dtype=torch.bool),
                 validIrreps=codec.validIrreps(support), qTarget=codec.encode(raw),
-                qScale=torch.ones(edges, 5832), hamiltonian=raw, actualMaskRatio=1.0)
+                qScale=torch.ones(edges, codec.irreps.dim), hamiltonian=raw, actualMaskRatio=1.0)
 
 
 def testProjectionEnforcesFullComplexHermitianAndGradient(codec):

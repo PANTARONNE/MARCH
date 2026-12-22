@@ -24,6 +24,8 @@ def main():
     try:
         setSeed(config["seed"])
         checkpoint = readCheckpoint(args.checkpoint)
+        if checkpoint["config"]["model"]["representation"] != config["model"]["representation"]:
+            raise ValueError("Evaluation representation must match the checkpoint")
         if checkpoint["config"]["model"].get("inputMode", "hAndS") != config["model"].get("inputMode", "hAndS"):
             raise ValueError("Evaluation inputMode must match the checkpoint")
         manifest = readJson(config["data"]["manifestPath"])
@@ -34,7 +36,7 @@ def main():
             raise ValueError(f"No records in {args.split} split")
         model = ReconstructionModel(checkpoint["config"]["model"]).to(context["device"])
         model.load_state_dict(checkpoint["model"])
-        codec = SocCodec(device=context["device"])
+        codec = SocCodec(device=context["device"], representation=model.representation)
         metrics, count = evaluate(model, records, codec, checkpoint["statistics"],
                                   ReconstructionLoss(codec), config, context, split=args.split)
         if context["rank"] == 0:

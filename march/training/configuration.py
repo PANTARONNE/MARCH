@@ -26,6 +26,11 @@ def loadConfig(path):
     parent = config.pop("extends", None)
     if parent:
         config = mergeConfig(loadConfig(path.parent / parent), config)
+    model = config.get("model")
+    if model is not None:
+        representation = model.setdefault("representation", "spinScalar")
+        if representation not in ("spinScalar", "fullSOC"):
+            raise ValueError(f"Unknown representation: {representation}")
     return config
 
 

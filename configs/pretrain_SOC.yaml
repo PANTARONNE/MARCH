@@ -1,0 +1,9 @@
+extends: pretrain_30.yaml
+runName: marchPretrainSOC
+outputDir: runs/pretrain_30_SOC
+model:
+  representation: fullSOC
+data:
+  cacheRoot: /srv/cache/wzy/HAM_SOC_DATABASE/pretrain_SOC
+  manifestPath: runs/dataPreparation_SOC/manifest.json
+  statisticsPath: runs/dataPreparation_SOC/statistics_HtoH.json

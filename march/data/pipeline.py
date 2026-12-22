@@ -9,7 +9,31 @@ import torch
 
 from .geometry import auditSupport, buildGeometry, verifyLossOrbits, sampleMask, stableSeed
 
-schemaVersion = 1
+schemaVersion = 2
+
+
+def spinScalarSample(sample):
+    """Take the real, normalized spin trace locally, before selecting a gauge."""
+    support = sample["support"]
+    if support.shape[1:] != (54, 54) or support.dtype != torch.bool:
+        raise ValueError("Projection requires spin-major SOC orbital support")
+    spatial = auditSupport(support)[:, :27, :27].contiguous()
+    audit = dict(sample.get("audit", {}))
+    result = dict(sample, support=spatial, schemaVersion=schemaVersion,
+                  representation="spinScalar", audit=audit)
+    for key in ("hamiltonian", "overlap"):
+        raw = sample[key]
+        if raw.shape != support.shape or raw.dtype != torch.complex64:
+            raise ValueError(f"Invalid SOC {key} shape or dtype")
+        if not torch.isfinite(torch.view_as_real(raw)).all():
+            raise ValueError(f"Nonfinite SOC {key}")
+        trace = (raw[:, :27, :27] + raw[:, 27:, 27:]) * .5
+        audit[key + "ImaginaryResidual"] = trace.imag.abs().max().item()
+        result[key] = trace.real.contiguous()
+    if "reverseIndex" in sample:
+        h = result["hamiltonian"]
+        audit["hermitianMaxError"] = (h - h[sample["reverseIndex"]].mT).abs().max().item()
+    return result
 
 
 def officialRotate(raw, rotation):
@@ -17,19 +41,27 @@ def officialRotate(raw, rotation):
     activateNextHam()
     from tg_src.e3modules import Rotate
     from .geometry import shellAngular
-    transform = Rotate(raw.dtype, device_torch="cpu", spinful=True)
+    transform = Rotate(raw.dtype, device_torch="cpu", spinful=raw.is_complex())
     return transform.rotate_openmx_H_full(raw.cpu(), rotation.float().cpu(),
                                         list(shellAngular), list(shellAngular))
 
 
-def loadSample(path, verifySymmetry=True, *, checkMask=True):
+def loadSample(path, verifySymmetry=True, *, checkMask=True, representation=None):
     """Read allowed fields only; compact files retain no spectra or alternative H."""
     path = Path(path)
     data = torch.load(str(path), map_location="cpu", weights_only=True, mmap=True)
     if isinstance(data, dict):
-        if data.get("schemaVersion") != schemaVersion:
+        version = data.get("schemaVersion")
+        actual = data.get("representation", "fullSOC")
+        if (version, actual) not in ((1, "fullSOC"), (schemaVersion, "spinScalar")):
             raise ValueError(f"Unsupported compact sample schema: {path}")
+        if representation is not None and actual != representation:
+            raise ValueError(f"{path}: expected {representation} cache, found {actual}")
         return data
+    if representation is None:
+        representation = "spinScalar"
+    if representation not in ("spinScalar", "fullSOC"):
+        raise ValueError(f"Unknown representation: {representation}")
     if not isinstance(data, (list, tuple)) or len(data) != 18:
         raise ValueError(f"Expected audited 18-field SOC source, got {type(data).__name__}")
     from pymatgen.core import Element
@@ -61,23 +93,26 @@ def loadSample(path, verifySymmetry=True, *, checkMask=True):
         if (~support).any() and value[~support].abs().max().item() > 1e-6:
             raise ValueError(f"Nonzero {name} outside declared support")
     sample = {
-        "schemaVersion": schemaVersion, "materialId": path.stem,
+        "schemaVersion": 1, "representation": "fullSOC", "materialId": path.stem,
         "sourcePath": str(path.resolve()), "lattice": torch.as_tensor(data[1]).float(),
         "positions": positions, "atomicNumbers": atomicNumbers,
         "edgeIndex": edgeIndex, "edgeVec": torch.as_tensor(data[10]).float().contiguous(),
         "hamiltonian": hamiltonian, "overlap": overlap, "support": support,
     }
+    if representation == "spinScalar":
+        sample = spinScalarSample(sample)
     geometry, baseRelations, candidates = buildGeometry(sample)
     sample.update(geometry)
     # This metadata is used only by the loss, never sampling or model inputs.
     sample["lossOrbit"] = verifyLossOrbits(sample, baseRelations, candidates if verifySymmetry else [], officialRotate)
     sample["symmetryVerified"] = bool(verifySymmetry)
     sample["audit"] = {
+        **sample.get("audit", {}),
         "edges": len(source), "atoms": len(positions),
         "maskGroups": int(sample["maskGroup"].max()) + 1,
         "lossOrbits": int(sample["lossOrbit"].max()) + 1,
         "candidateOperations": len(candidates),
-        "hermitianMaxError": float((hamiltonian - hamiltonian[sample["reverseIndex"]].mH).abs().max()),
+        "hermitianMaxError": float((sample["hamiltonian"] - sample["hamiltonian"][sample["reverseIndex"]].mH).abs().max()),
     }
     # Admission and mask feasibility depend only on geometry and allowed S.
     if checkMask:
@@ -175,7 +210,7 @@ def allBlockTarget(sample):
     return hamiltonian - reference * overlap, reference
 
 
-def validateStatistics(statistics, inputMode):
+def validateStatistics(statistics, inputMode, representation):
     """Legacy statistics use the visible-block gauge, including for S-only inputs."""
     if inputMode not in ("hAndS", "sOnly", "structureOnly"):
         raise ValueError(f"Unknown inputMode: {inputMode}")
@@ -183,6 +218,13 @@ def validateStatistics(statistics, inputMode):
     actual = statistics.get("inputMode", "hAndS"), statistics.get("energyReference", "visibleBlocks")
     if actual != expected:
         raise ValueError(f"Statistics inputMode/energyReference {actual} incompatible with {inputMode}")
+    if statistics.get("representation", "fullSOC") != representation:
+        raise ValueError(f"Statistics representation incompatible with {representation}")
+
+
+def validateSample(sample, codec):
+    if sample.get("representation", "fullSOC") != codec.representation:
+        raise ValueError(f"{sample['materialId']}: cache representation incompatible with {codec.representation}")
 
 
 codecMetadata = weakref.WeakKeyDictionary()
@@ -245,8 +287,12 @@ def scaleTensors(sample, codec, statistics, channel):
 
 def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6, inputMode="hAndS"):
     """Fit frozen RMS statistics; all edge/irrep reductions are vectorized."""
-    if scaleFloor <= 0:
-        raise ValueError("scaleFloor must be positive")
+    partial = accumulateStatistics(samples, codec, seed, maskRatio, inputMode)
+    return finishStatistics([partial], codec, seed, maskRatio, inputMode, scaleFloor)
+
+
+def accumulateStatistics(samples, codec, seed, maskRatio, inputMode):
+    """Collect sums and counts before applying the RMS floor."""
     if inputMode not in ("hAndS", "sOnly", "structureOnly"):
         raise ValueError(f"Unknown inputMode: {inputMode}")
     structureOnly = inputMode == "structureOnly"
@@ -255,6 +301,7 @@ def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6, inpu
     coefficientToIrrep = codec.coefficientToIrrep
     dimensions = normalizationMetadata(codec)["dimensions"]
     for sample in samples:
+        validateSample(sample, codec)
         if sample.get("split", "train") != "train":
             raise ValueError("Statistics may only be fitted on training samples")
         trainIds.append(sample["materialId"])
@@ -288,9 +335,26 @@ def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6, inpu
                         previous = accumulator.setdefault(key, [0.0, 0])
                         previous[0] += float(total)
                         previous[1] += int(count)
+    return trainIds, accumulators
+
+
+def finishStatistics(partials, codec, seed, maskRatio, inputMode, scaleFloor=1e-6):
+    """Reduce ordered training shards by coefficient count, including short tails."""
+    if scaleFloor <= 0:
+        raise ValueError("scaleFloor must be positive")
+    structureOnly = inputMode == "structureOnly"
+    trainIds, accumulators = [], {}
+    for ids, channels in partials:
+        trainIds.extend(ids)
+        for channel, values in channels.items():
+            accumulator = accumulators.setdefault(channel, {})
+            for key, (total, count) in values.items():
+                group = accumulator.setdefault(key, [0., 0])
+                group[0] += total
+                group[1] += count
     if not trainIds:
         raise ValueError("Cannot fit scales on an empty training pool")
-    result = {"schemaVersion": schemaVersion, "scaleFloor": scaleFloor,
+    result = {"schemaVersion": schemaVersion, "representation": codec.representation, "scaleFloor": scaleFloor,
               "trainIds": sorted(trainIds), "seed": seed,
               "inputMode": "structureOnly" if structureOnly else "hAndS",
               "energyReference": "allBlocks" if structureOnly else "visibleBlocks",
@@ -313,7 +377,8 @@ def fitStatistics(samples, codec, seed=2026, maskRatio=.3, scaleFloor=1e-6, inpu
 
 def prepareSample(sample, codec, statistics, seed=2026, epoch=0, maskRatio=.3, inputMode="hAndS"):
     """Return an allowlisted model input, separate from all supervision metadata."""
-    validateStatistics(statistics, inputMode)
+    validateStatistics(statistics, inputMode, codec.representation)
+    validateSample(sample, codec)
     device = codec.device
     modelInput = {key: sample[key].to(device) for key in ("edgeIndex", "edgeVec", "atomicNumbers")}
     scaleIrrep, qScale = scaleTensors(sample, codec, statistics, "h")

@@ -1,10 +1,5 @@
 extends: pretrain_30.yaml
 runName: marchPretrain50Dynamic
-outputDir: runs/pretrain_50_dynamic
+outputDir: runs/pretrain_50_scalar
 data:
   maskRatio: 0.50
-training:
-  numworkers: 2
-  maxAtomsPerDevice: 384
-  maxEdgesPerDevice: 40000
-  bucketSize: 512

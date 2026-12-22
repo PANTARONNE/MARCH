@@ -20,8 +20,8 @@ from march.data.pipeline import loadSample, cacheSample
 geometryKeys = ("lattice", "positions", "atomicNumbers")
 
 
-def prepareSource(source, cacheRoot, stagedPath):
-    sample = loadSample(source)
+def prepareSource(source, cacheRoot, stagedPath, representation):
+    sample = loadSample(source, representation=representation)
     cachePath = cacheRoot / f"{sample['materialId']}.pt"
     cacheSample(sample, stagedPath, finalPath=cachePath)
     item = {key: sample[key] for key in ("materialId", "sourcePath", "cachePath", "audit")}
@@ -31,7 +31,7 @@ def prepareSource(source, cacheRoot, stagedPath):
     return item
 
 
-def preparedSources(sources, cacheRoot, requested, workers):
+def preparedSources(sources, cacheRoot, requested, workers, representation):
     if requested <= 0 or not sources:
         return
     workers = min(workers, requested, len(sources))
@@ -48,14 +48,14 @@ def preparedSources(sources, cacheRoot, requested, workers):
             while len(pending) < min(workers, remaining) and nextIndex < len(sources):
                 source = sources[nextIndex]
                 stagedPath = Path(staging) / f"{nextIndex}.pt"
-                future = executor.submit(prepareSource, source, cacheRoot, stagedPath) if executor else None
+                future = executor.submit(prepareSource, source, cacheRoot, stagedPath, representation) if executor else None
                 pending.append((source, stagedPath, future))
                 nextIndex += 1
             if not pending:
                 break
             source, stagedPath, future = pending.popleft()
             try:
-                item = future.result() if future else prepareSource(source, cacheRoot, stagedPath)
+                item = future.result() if future else prepareSource(source, cacheRoot, stagedPath, representation)
                 # Publish in source order, including inputs with the same material ID.
                 stagedPath.replace(item["cachePath"])
             except BrokenProcessPool:
@@ -91,7 +91,8 @@ def prepareData(config):
     workers = dataConfig.get("prepareWorkers", 1)
     if type(workers) is not int or workers < 1:
         raise ValueError("data.prepareWorkers must be a positive integer")
-    for item, record in preparedSources(sources, cacheRoot, requested, workers):
+    representation = config.get("model", {}).get("representation", "spinScalar")
+    for item, record in preparedSources(sources, cacheRoot, requested, workers, representation):
         if record is not None:
             excluded.append(record)
             print(json.dumps({"excluded": record}), flush=True)

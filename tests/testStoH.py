@@ -22,14 +22,14 @@ mode = "structureOnly"
 @pytest.fixture(scope="module")
 def codec():
     torch.set_num_threads(2)
-    return SocCodec()
+    return SocCodec(representation="fullSOC")
 
 
 @pytest.fixture(scope="module")
 def model():
     torch.set_num_threads(2)
     torch.manual_seed(2026)
-    return ReconstructionModel({"preset": "smoke", "inputMode": mode}).eval()
+    return ReconstructionModel({"representation": "fullSOC", "preset": "smoke", "inputMode": mode}).eval()
 
 
 def testMatchedInitializationAndTrainingPlan():
@@ -37,7 +37,7 @@ def testMatchedInitializationAndTrainingPlan():
     baseline = loadConfig("configs/pretrain_30.yaml")
     structure = loadConfig("configs/pretrain_StoH.yaml")
     assert structure["model"] == dict(baseline["model"], inputMode=mode)
-    assert structure["data"] == dict(baseline["data"], statisticsPath="runs/dataPreparation/statistics_StoH.json")
+    assert structure["data"] == dict(baseline["data"], statisticsPath="runs/dataPreparation/statistics_scalar_StoH.json")
     assert structure["outputDir"] != baseline["outputDir"]
     for key in ("optimizer", "scheduler", "training", "seed", "logging"):
         assert structure[key] == baseline[key]
@@ -172,6 +172,7 @@ def testGeometryEquivarianceAndPermutation(model, periodic):
 
 def testSingleForwardPairedEvaluationAndAbsentTypes(codec, model):
     config = loadConfig("configs/pretrain_StoH.yaml")
+    config["model"]["representation"] = "fullSOC"
     samples = [makeSample("mp-1"), makeSample("mp-2")]
     stats = pipeline.fitStatistics(samples, codec, inputMode=mode)
     # Drop the onsite edge from the second crystal while retaining reverse pairs.

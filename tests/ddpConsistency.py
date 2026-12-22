@@ -12,23 +12,25 @@ import torch
 import torch.distributed as distributed
 from torch.nn.parallel import DistributedDataParallel
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from march.codec import SocCodec
 from march.models.reconstructionModel import ReconstructionModel
 from march.optim.optimizerFactory import createOptimizer
 from march.training.configuration import loadConfig
 
 
-def makeInput(index, device, inputMode="hAndS"):
+def makeInput(index, device, inputMode, codec):
     generator = torch.Generator().manual_seed(100 + index)
     if inputMode == "structureOnly":
         vector = torch.randn(3, generator=generator)
         return {"edgeIndex": torch.tensor([[0, 1, 0, 1], [0, 1, 1, 0]], device=device),
                 "edgeVec": torch.stack([torch.zeros(3), torch.zeros(3), vector, -vector]).to(device),
                 "atomicNumbers": torch.tensor([6, 8], device=device)}
-    qH = torch.randn(4, 5832, generator=generator) * .2
+    qH = torch.randn(4, codec.irreps.dim, generator=generator) * .2
     hidden = torch.tensor([False, True, False, False])
     qH[hidden] = 0
-    return {"qH": qH.to(device), "qS": (torch.randn(4, 5832, generator=generator) * .1).to(device),
-            "hiddenMask": hidden.to(device), "support": torch.ones(4, 54, 54, dtype=torch.bool, device=device),
+    return {"qH": qH.to(device), "qS": (torch.randn(qH.shape, generator=generator) * .1).to(device),
+            "hiddenMask": hidden.to(device),
+            "support": torch.ones(4, codec.matrixSize, codec.matrixSize, dtype=torch.bool, device=device),
             "edgeIndex": torch.tensor([[0, 1, 0, 1], [0, 1, 1, 0]], device=device),
             "edgeVec": torch.tensor([[0., 0., 0.], [0., 0., 0.], [1., 2., 3.], [-1., -2., -3.]], device=device),
             "atomicNumbers": torch.tensor([6, 8], device=device)}
@@ -38,6 +40,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--inputMode", choices=["hAndS", "structureOnly"], default="hAndS")
+    parser.add_argument("--representation", choices=["spinScalar", "fullSOC"])
     parser.add_argument("--seed", type=int, help="Override the initialization seed for a numerical stress test")
     parser.add_argument("--output", default="reports/cpuDdpConsistency.json")
     args = parser.parse_args()
@@ -55,6 +58,9 @@ def main():
         seed = args.seed if args.seed is not None else experiment["seed"]
         torch.manual_seed(seed)
         config = dict(experiment["model"], preset="smoke")
+        if args.representation:
+            config["representation"] = args.representation
+        codec = SocCodec(representation=config["representation"])
         model = ReconstructionModel(config).to(device)
         serial = ReconstructionModel(config).to(device) if rank == 0 else None
         if serial is not None:
@@ -69,19 +75,19 @@ def main():
         for _ in range(2):
             for net in (ddp, serial):
                 if net is not None:
-                    warmup = net(makeInput(0, device, args.inputMode))["qPrediction"]
+                    warmup = net(makeInput(0, device, args.inputMode, codec))["qPrediction"]
                     warmup.square().mean().backward()
                     net.zero_grad(set_to_none=True)
                     del warmup
         errors = []
         for step in range(2):
             optimizer.zero_grad(set_to_none=True)
-            output = ddp(makeInput(rank + step * worldSize, device, args.inputMode))["qPrediction"]
+            output = ddp(makeInput(rank + step * worldSize, device, args.inputMode, codec))["qPrediction"]
             output.square().mean().backward()
             if rank == 0:
                 serialOptimizer.zero_grad(set_to_none=True)
                 for material in range(worldSize):
-                    expected = serial(makeInput(material + step * worldSize, device, args.inputMode))["qPrediction"]
+                    expected = serial(makeInput(material + step * worldSize, device, args.inputMode, codec))["qPrediction"]
                     (expected.square().mean() / worldSize).backward()
                 maximum = 0.0
                 for (name, parameter), (otherName, expectedParameter) in zip(model.named_parameters(), serial.named_parameters()):
@@ -103,7 +109,8 @@ def main():
         if rank == 0:
             result = {"passed": True, "device": args.device, "worldSize": worldSize, "inputMode": args.inputMode,
                       "seed": seed, "optimizerSteps": 2, "maximumGradientErrors": errors,
-                      "scope": "full four-layer SOC model including TraceGrad versus serial material averaging"}
+                      "representation": codec.representation,
+                      "scope": "full four-layer model including TraceGrad versus serial material averaging"}
             path = Path(args.output)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(result, indent=2), encoding="utf-8")

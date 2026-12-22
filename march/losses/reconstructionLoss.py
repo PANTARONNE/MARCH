@@ -1,4 +1,4 @@
-"""Pure hierarchical SOC reconstruction with physical Hermitian projection."""
+"""Pure hierarchical Hamiltonian reconstruction with physical Hermitian projection."""
 from __future__ import annotations
 
 import torch
