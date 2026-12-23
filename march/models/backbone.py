@@ -56,7 +56,7 @@ class NextHamBackbone(nn.Module):
             self.geometryIrreps, edgeVec[:, [1, 2, 0]],
             normalize=True, normalization="component")
 
-    def forward(self, nodeFeatures, edgeFeatures, modelInput, edgeSh):
+    def forward(self, nodeFeatures, edgeFeatures, modelInput, edgeSh, *, returnInvariant=False):
         source, target = modelInput["edgeIndex"]
         edgeLength = modelInput["edgeVec"].norm(dim=-1)
         radial = self.radial(edgeLength)
@@ -70,8 +70,10 @@ class NextHamBackbone(nn.Module):
             if index < len(self.traceGrad):
                 if not edgeFeatures.requires_grad:
                     edgeFeatures = edgeFeatures.detach().requires_grad_(True)
-                _, enhanced = self.traceGrad[index](edgeFeatures, retain_graph=True)
+                invariant, enhanced = self.traceGrad[index](edgeFeatures, retain_graph=True)
                 scale = (edgeFeatures.norm(dim=-1, keepdim=True) /
                          (enhanced.norm(dim=-1, keepdim=True) + 1e-5)).detach()
                 edgeFeatures = edgeFeatures + 0.2 * scale * enhanced
+        if returnInvariant:
+            return nodeFeatures, edgeFeatures, invariant
         return nodeFeatures, edgeFeatures

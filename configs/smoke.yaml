@@ -5,6 +5,7 @@ data:
   cacheRoot: /home/wang_zy/.cache/MARCH/smoke
   manifestPath: runs/smokePreparation/manifest.json
   statisticsPath: runs/smokePreparation/statistics.json
+  propertiesPath: null
   sourceIds: [mp-1, mp-10, mp-100, mp-1000, mp-10000, mp-10004, mp-10006, mp-1056418]
   trainCount: 6
   validationCount: 2

@@ -1,25 +1,28 @@
 # MARCH
 
-MARCH 默认在实数自旋标量哈密顿矩阵上进行掩码重建（H → H）或从结构预测全部块（StoH），也支持完整 SOC。排除 18 个在 Materials Project 中未找到或已弃用的 ID 后，服务器数据集包含 13,600 个训练、1,690 个验证和 1,690 个测试晶体。调整比例时，按固定种子将验证集的 8 个和测试集的 9 个单材料结构组移入训练集。两个任务共享等变主干和重建头，提供可迁移的编码器。
+MARCH 默认在实数自旋标量哈密顿矩阵上进行掩码重建（H → H）或从结构预测全部块（StoH），也支持完整 SOC。排除 18 个在 Materials Project 中未找到或已弃用的 ID 后，按模量和介电标签覆盖率分层，得到 13,600 个训练、1,690 个验证和 1,690 个测试晶体。两个任务共享等变主干和重建头，提供可迁移的编码器。
 
 ## 矩阵表示和服务器入口
 
 默认 `model.representation: spinScalar`。对原始自洽 SOC 矩阵 H 和 S 逐块取两个自旋对角块平均值的实部，得到 `[E,27,27]` 的 FP32 张量。这个投影移除了显式自旋相关分量和虚部，保留了 SOC 自洽计算对标量部分的影响。先投影，再计算能量参考和训练集统计。
 
-当前服务器使用 `runs/dataPreparation/manifest.json`。已有标量缓存和统计时直接选择一条训练命令：
+当前服务器使用 `runs/dataPreparationStratified/manifest.json`。新划分的标量缓存和统计准备好后，可以从以下命令中选择一条启动实验。
 
 ```bash
 conda activate MARCH
-CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh
-CONFIG=configs/pretrain_50.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh
-CONFIG=configs/pretrain_StoH.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh
+CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh --outputDir runs/pretrain_30_scalar_stratified
+CONFIG=configs/pretrain_50.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh --outputDir runs/pretrain_50_scalar_stratified
+CONFIG=configs/pretrain_StoH.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh --outputDir runs/pretrain_StoH_scalar_stratified
 ```
 
-### 初始化训练统计
+### 划分与训练统计
 
-标量缓存准备完成后，可以按需重新拟合训练统计。
+`data.propertiesPath` 默认指向项目根目录的 `mp_properties.csv`。体积模量、剪切模量任一项有有限数值即计为有模量标签，电子介电常数、总介电常数任一项有有限数值即计为有介电标签。标签覆盖率分为四类，各类按约 8∶1∶1 分配，等价结构整组进入同一分区。清单中的 `propertyCategoryCounts` 记录各分区的四类计数。
+
+在项目根目录运行以下命令可复用已有的标量缓存和结构分组，并按新训练集拟合统计。首次准备时省略 `--resplitFrom` 参数，脚本会处理原始源文件。
 
 ```bash
+python prepareData.py --config configs/pretrain_30.yaml --resplitFrom runs/dataPreparation/manifest.json
 python fitStatistics.py --config configs/pretrain_30.yaml --workers 8
 python fitStatistics.py --config configs/pretrain_StoH.yaml --workers 8
 ```
@@ -36,7 +39,7 @@ python fitStatistics.py --config configs/pretrain_SOC.yaml --workers 8
 CONFIG=configs/pretrain_SOC.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh
 ```
 
-没有表示字段的历史 checkpoint 和统计按 `fullSOC` 读取。旧实验评估或续训时，在原配置副本中显式指定 `model.representation: fullSOC`，并确保原划分、缓存内容和冻结统计与该实验匹配。新建实验的清单可能与历史划分不同。标量和 SOC 模型的输入与输出维度不同，跨表示须从头训练。
+旧实验评估或续训时，使用该运行目录中的 `resolvedConfig.yaml`，其中记录了对应的清单和冻结统计路径。没有表示字段的历史 checkpoint 和统计按 `fullSOC` 读取，这类旧配置需要显式指定 `model.representation: fullSOC`。标量和 SOC 模型的输入与输出维度不同，跨表示须从头训练。
 
 ## 本机运行
 
@@ -101,15 +104,15 @@ python calibrateBatch.py --config configs/pretrain_30.yaml
 CUDA_VISIBLE_DEVICES=0 python calibrateBatch.py --config configs/pretrain_30.yaml --measure
 ```
 
-在当前 13,600 个训练晶体上，标量主模型以单卡 A800 80GB、FP32、每卡最多 384 个原子和 40,000 条边、梯度累积 2 次实测。每个配置选择 8 组代表性 batch，各执行两次优化步骤，最大样本为 39,987 条边。30% 和 50% 掩码的峰值分配显存均为 37.12 GiB，StoH 为 34.68 GiB。这些结果不含 DDP 通信开销。更换显卡、数据集或使用完整 SOC 时需重新标定。
+在原划分的 13,600 个训练晶体上，标量主模型以单卡 A800 80GB、FP32、每卡最多 384 个原子和 40,000 条边、梯度累积 2 次实测。每个配置选择 8 组代表性 batch，各执行两次优化步骤，最大样本为 39,987 条边。30% 和 50% 掩码的峰值分配显存均为 37.12 GiB，StoH 为 34.68 GiB。这些结果不含 DDP 通信开销。更换显卡、数据集或使用完整 SOC 时需重新标定。
 
 标定时可用 `--maxAtomsPerDevice`、`--maxEdgesPerDevice` 尝试其他上限。比较各档输出的 `allocatedMiB`、`reservedMiB` 和耗时，并为 DDP 通信及未抽到的 batch 留出余量。新实验可直接使用动态配置。若从同表示的固定组批实验切换，须使用 epoch 边界的 checkpoint。切换会继承模型、优化器、调度器与进度，在新目录内重新记录最佳验证损失。
 
 ```bash
-CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
+CONFIG=runs/pretrain_30_scalar/resolvedConfig.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
   --switchToDynamic --resume runs/pretrain_30_scalar_fixed/latest.pt
 # 后续以动态 checkpoint 精确续训
-CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
+CONFIG=runs/pretrain_30_scalar/resolvedConfig.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
   --resume runs/pretrain_30_scalar/latest.pt
 ```
 
@@ -125,20 +128,61 @@ CONFIG=configs/pretrain_30.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
 export CONFIG=configs/pretrain_StoH.yaml
 python fitStatistics.py --config "$CONFIG" --device cuda
 CUDA_VISIBLE_DEVICES=0 python calibrateBatch.py --config "$CONFIG" --measure
-NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh
+NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh --outputDir runs/pretrain_StoH_scalar_stratified
 
 # 中断后恢复
-NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh --resume runs/pretrain_StoH_scalar/latest.pt
+CONFIG=runs/pretrain_StoH_scalar_stratified/resolvedConfig.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh \
+  --resume runs/pretrain_StoH_scalar_stratified/latest.pt
 # 仅在最终评估时使用测试集
-python evaluate.py --config "$CONFIG" --checkpoint runs/pretrain_StoH_scalar/best.pt --split test
+python evaluate.py --config "$CONFIG" --checkpoint runs/pretrain_StoH_scalar_stratified/best.pt --split test
 ```
 
 - `model.inputMode: structureOnly` 只允许 `atomicNumbers`、`edgeIndex`、`edgeVec` 进入模型。预测范围是缓存中的周期块。推理时需要按同样的规则提供周期图。未指定模式的旧配置继续使用 `hAndS`。
-- 对每个晶体在全部有效块上计算 `cAll = Re⟨S,H⟩ / ⟨S,S⟩`，监督目标为 `H - cAll S`。原始能量零点无法从定零后的预测单独恢复。只用训练集的定零 H 拟合分组 RMS，保存到 `runs/dataPreparation/statistics_scalar_StoH.json`。不同任务的统计文件不能混用。
+- 对每个晶体在全部有效块上计算 `cAll = Re⟨S,H⟩ / ⟨S,S⟩`，监督目标为 `H - cAll S`。原始能量零点无法从定零后的预测单独恢复。只用训练集的定零 H 拟合分组 RMS，保存到 `runs/dataPreparationStratified/statistics_scalar_StoH.json`。不同任务的统计文件不能混用。
 - StoH 训练的 `actualMaskRatio` 为 0，`supervisedRatio` 为 1。所有有效块参与现有分层损失，按全块验证损失选择 `best.pt`。验证和测试同时报告 `rawMae`、`onsiteMae`、`offsiteMae`，每类仅平均含该类块的材料。
 - 继承的 `maskRatio: 0.30` 只用于配对评分。复用 H → H 的验证种子、闭包和重采样，在可见集合上分别对预测 H 和真值 H 求能量参考，只对隐藏块的有效矩阵元计算 `paired30RawMae`。实际掩码比例见 `paired30ActualMaskRatio`。该过程复用同一次前向，评分侧的 S 和真值不会进入模型。
 
 **数值保护与历史结果**　新训练的 H → H 和 StoH 都在 NextHAM 等变归一化之前，对每个节点或边的同一类非标量 irrep 计算均方值。若均方值低于 FP32 的机器精度，就将整组置零，避免几何对称性造成的舍入残差被逐层放大。对应的 RMS 阈值约为 `3.45e-4`，见 `runMetadata.json` 的 `irrepRmsFloor`。归一化层的原始 epsilon 和可训练参数不变。模型通过 PyTorch `state_dict` 的版本元数据区分新旧行为。旧 H → H 检查点在评估、恢复及再次保存时沿用原算法，阈值为 0。严格配对时应从同一随机种子重新训练两条路线。
+
+### Trace 和 Block 辅助损失
+
+以下两个实验分别继承 H → H 30% 和 StoH 的配置，使用现有分层划分、缓存及各自的训练集统计，从随机权重开始训练。两份配置使用独立的输出目录。运行前可用对应配置执行 `calibrateBatch.py --measure` 复核显存预算。
+
+```bash
+CONFIG=configs/pretrain_30_traceBlock.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh
+CONFIG=configs/pretrain_StoH_traceBlock.yaml NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh
+
+# 以 H → H 为例，恢复训练并独立评估验证集
+RUN=runs/pretrain_30_traceBlock_scalar_stratified
+CONFIG="$RUN/resolvedConfig.yaml" NPROC_PER_NODE=4 bash scripts/runMultiGpu.sh --resume "$RUN/latest.pt"
+python evaluate.py --config "$RUN/resolvedConfig.yaml" --checkpoint "$RUN/best.pt" --split validation
+```
+
+两项权重均为有限非负数，缺省为 0。将任一权重改为 0 可关闭该项，两项均为 0 时沿用基线。消融实验应另设 `outputDir`。精确续训要求权重与检查点一致，独立评估使用检查点中的模型和损失设置。
+
+```yaml
+loss:
+  traceWeight: 0.1
+  blockWeight: 0.1
+```
+
+令 $H_b^*$ 为定零后的真实块，$\hat H_b$ 为合并重复块并完成 Hermitian 投影的预测，$N_b$ 为有效矩阵元数，$\sigma$ 为统计文件中的 `h.global`。只在有效矩阵元上计算
+
+$$
+T_b^*=\log\left(1+\frac{\|H_b^*\|_F^2}{N_b\sigma^2}\right),\qquad
+\ell_{T,b}=|\hat T_b-T_b^*|,\qquad
+\ell_{B,b}=\frac{\|\hat H_b-H_b^*\|_F}{\sqrt{N_b}\,\sigma}.
+$$
+
+启用 Trace 时，第三层 Transformer 的 TraceGrad 不变量由独立线性头读出，每块预测一个 $\hat T_b$。主模型增加 257 个参数，smoke 增加 65 个。两项辅助损失都沿用重建损失的块选择和分层平均。H → H 仅监督隐藏块，StoH 监督全部有效块。
+
+$$
+L=L_{\mathrm{recon}}+w_T L_{\mathrm{trace}}+w_B L_{\mathrm{block}}.
+$$
+
+- 终端、`metrics.jsonl` 和 W&B 的 `train/`、`validation/` 下，`loss` 是总损失。启用任一辅助项时额外报告未加权的 `reconLoss`、`traceLoss` 和 `blockLoss`，关闭的辅助项记为 0。基线保留原有损失字段。
+- `best.pt` 和 `bestValidationLoss` 始终按验证集原重建损失选优。辅助实验使用 `validation/reconLoss`，基线使用 `validation/loss`。
+- 验证和独立评估均报告 `rawMae`、`onsiteMae` 和 `offsiteMae`。每个晶体先在受监督块的有效矩阵元上计算分类 MAE，再按含该类监督的晶体等权平均。整个分区都缺少某类监督时省略该字段。StoH 的 `paired30RawMae` 仍单独报告。
 
 ## 模块边界和可替换接口
 
@@ -148,14 +192,14 @@ python evaluate.py --config "$CONFIG" --checkpoint runs/pretrain_StoH_scalar/bes
 | `march/codec` | 官方空间轨道或 SOC 分解/逆变换、壳层排列、有效 irrep 元数据、官方旋转 |
 | `march/models` | H/S 或纯结构输入编码、四层 NextHAM 骨架、TraceGrad、编码器接口 |
 | `march/heads` | 按表示构造的等变重建头，可替换或扩展性质头 |
-| `march/losses` | 重复副本合并、Hermitian 投影、纯重建分层损失 |
+| `march/losses` | 重复副本合并、Hermitian 投影、分层重建及可选 Trace、Block 损失 |
 | `march/optim` | 独立优化器和调度器工厂 |
 | `march/training` | 单卡/DDP、累积、验证、完整状态恢复 |
 | `march/logging` | rank 0 wandb 在线/离线和本地 JSONL |
 
-`prepareSample` 返回隔离的 `modelInput` 与 `target`。`ReconstructionModel.forward(modelInput)` 默认只返回 `qPrediction`；`encode` 或显式 `returnFeatures=True` 可供后续读出。模型拒绝输入白名单之外的字段。默认重建头预测 729 个空间轨道系数（L=0…6），完整 SOC 模式预测 5,832 个实系数（四个复自旋块，J=0…7）。损失负责逆归一化和物理投影。最终节点特征合入重建上下文，确保末层节点更新也受到监督。
+`prepareSample` 返回隔离的 `modelInput` 与 `target`。使用完整配置构造 `ReconstructionModel(config)`。`forward(modelInput)` 默认只返回 `qPrediction`，启用 Trace 时额外返回 `tracePrediction`。`encode` 或显式 `returnFeatures=True` 可供后续读出。模型拒绝输入白名单之外的字段。默认重建头预测 729 个空间轨道系数（L=0…6），完整 SOC 模式预测 5,832 个实系数（四个复自旋块，J=0…7）。损失负责逆归一化和物理投影。最终节点特征合入重建上下文，确保末层节点更新也受到监督。
 
-自有脚本和普通函数采用 lowerCamelCase；Python 特殊方法、pytest 注入参数和第三方源码保留框架原名。`thirdParty/nextHam/UPSTREAM.json` 记录来源、版本和 24 份原始源码/许可证文件的哈希；上游文件保持原样，适配代码置于 `march/`。`mp_properties.csv` 已复制到项目根目录，预训练不读取性质标签。
+自有脚本和普通函数采用 lowerCamelCase；Python 特殊方法、pytest 注入参数和第三方源码保留框架原名。`thirdParty/nextHam/UPSTREAM.json` 记录来源、版本和 24 份原始源码/许可证文件的哈希；上游文件保持原样，适配代码置于 `march/`。`mp_properties.csv` 的标签覆盖率只用于划分。
 
 ## 数学与数据约定
 
@@ -167,7 +211,7 @@ python evaluate.py --config "$CONFIG" --checkpoint runs/pretrain_StoH_scalar/bes
 - `cVis` 仅从可见 H/S 求得，固定块权重为 1。隐藏 H 输入严格为零，不填入 `-cVis*S`。参考分母太小时重采样；必要时仅依赖 S 选择最近的可行闭包比例，无法满足则报错，不读取隐藏 H 决定掩码。
 - 归一化仅用训练集拟合 RMS。同一无序元素—径向壳层对的全部角动量通道和反向副本共享尺度，完整 SOC 模式还在自旋和实虚部间共享尺度。未见分组使用冻结的训练集全局尺度，不减去分量均值。
 - 预测恢复物理尺度并官方逆变换后，先平均重复存储副本，再做 Hermitian 投影，再官方分解。损失按有效 irrep 的维度与尺度归一化，依次平均块内 irrep、等价成员、等价轨道、存在的 onsite/offsite 类型以及材料。
-- TraceGrad 用作前三层特征增强，不添加迹或范数辅助损失；验证/冻结编码器也保留前向所需特征导数，不能用 `torch.inference_mode()` 包裹整个模型。
+- TraceGrad 用作前三层特征增强。验证/冻结编码器也保留前向所需特征导数，不能用 `torch.inference_mode()` 包裹整个模型。
 
 ## 优化、日志与验收
 

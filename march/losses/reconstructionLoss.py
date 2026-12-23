@@ -1,18 +1,23 @@
-"""Pure hierarchical Hamiltonian reconstruction with physical Hermitian projection."""
+"""Hierarchical Hamiltonian reconstruction and optional invariant and block losses."""
 from __future__ import annotations
 
+import math
 import torch
 from torch import nn
+from march.training.configuration import lossWeights
 
 
-def hierarchicalMean(blockLoss, validIrreps, hiddenMask, lossOrbit, onsiteMask):
-    """Average irrep copies, members, orbits, present block types, then materials."""
+def meanIrreps(blockLoss, validIrreps, hiddenMask):
     if not hiddenMask.any():
         raise ValueError("Reconstruction loss requires at least one hidden block")
     validCount = validIrreps.sum(1)
     if (validCount[hiddenMask] == 0).any():
         raise ValueError("Hidden block has no valid orbital coefficients")
-    perBlock = (blockLoss * validIrreps).sum(1) / validCount.clamp_min(1)
+    return (blockLoss * validIrreps).sum(1) / validCount.clamp_min(1)
+
+
+def meanBlocks(perBlock, hiddenMask, lossOrbit, onsiteMask):
+    """Reduce one or more loss columns in the same orbit traversal."""
     typeLosses = []
     for onsite in (True, False):
         selected = hiddenMask & (onsiteMask == onsite)
@@ -21,15 +26,23 @@ def hierarchicalMean(blockLoss, validIrreps, hiddenMask, lossOrbit, onsiteMask):
         orbitLosses = []
         for orbit in torch.unique(lossOrbit[selected]):
             members = selected & (lossOrbit == orbit)
-            orbitLosses.append(perBlock[members].mean())
-        typeLosses.append(torch.stack(orbitLosses).mean())
-    return torch.stack(typeLosses).mean()
+            orbitLosses.append(perBlock[members].mean(0))
+        typeLosses.append(torch.stack(orbitLosses).mean(0))
+    return torch.stack(typeLosses).mean(0)
+
+
+def hierarchicalMean(blockLoss, validIrreps, hiddenMask, lossOrbit, onsiteMask):
+    return meanBlocks(meanIrreps(blockLoss, validIrreps, hiddenMask), hiddenMask, lossOrbit, onsiteMask)
 
 
 class ReconstructionLoss(nn.Module):
-    def __init__(self, codec):
+    def __init__(self, codec, options=None):
         super().__init__()
         self.codec = codec
+        self.traceWeight, self.blockWeight = lossWeights({} if options is None else options)
+        self.logKeys = ("loss",)
+        if self.traceWeight or self.blockWeight:
+            self.logKeys += ("reconLoss", "traceLoss", "blockLoss")
 
     def projectRaw(self, prediction, target):
         """Denormalize, official inverse and project in raw matrix space."""
@@ -51,17 +64,50 @@ class ReconstructionLoss(nn.Module):
             if len(prediction) != len(target) or not target:
                 raise ValueError("Material prediction/target batch lengths differ or are empty")
             return torch.stack([self.forward(p, t) for p, t in zip(prediction, target)]).mean()
-        _, projected = self.projectPrediction(prediction, target)
+        return self.components(prediction, target)["loss"]
+
+    def components(self, prediction, target, *, returnRaw=False):
+        """Compute one material's objective, optionally reusing its projection for MAE."""
+        output = prediction if isinstance(prediction, dict) else {"qPrediction": prediction}
+        raw, projected = self.projectPrediction(output["qPrediction"], target)
         squared = ((projected - target["qTarget"]) / target["qScale"]).square()
         perIrrep = torch.zeros_like(target["validIrreps"], dtype=squared.dtype)
         perIrrep.scatter_add_(1, self.codec.coefficientToIrrep[None].expand(len(squared), -1), squared)
         perIrrep = perIrrep / self.codec.irrepDimensions
-        return hierarchicalMean(perIrrep, target["validIrreps"], target["hiddenMask"],
-                                target["lossOrbit"], target["onsiteMask"])
+        hidden = target["hiddenMask"]
+        recon = meanIrreps(perIrrep, target["validIrreps"], hidden)
+        groups = (hidden, target["lossOrbit"], target["onsiteMask"])
+        if self.traceWeight or self.blockWeight:
+            scale = target["hGlobal"]
+            if not math.isfinite(scale) or scale <= 0:
+                raise ValueError("Auxiliary losses require a finite positive global H RMS")
+            support = target["support"]
+            count = support.sum((1, 2)).to(recon.dtype)
+            truth = target["hamiltonian"].masked_fill(~support, 0.)
+            trace = block = torch.zeros_like(recon)
+            if self.traceWeight:
+                if "tracePrediction" not in output or output["tracePrediction"].shape != recon.shape:
+                    raise ValueError("Trace supervision requires one tracePrediction per block")
+                label = torch.log1p(truth.abs().square().sum((1, 2)) / (count * scale**2))
+                trace = (output["tracePrediction"] - label).abs()
+            if self.blockWeight:
+                residual = torch.linalg.vector_norm(raw - truth, dim=(1, 2))
+                block = residual / (count.sqrt() * scale)
+            recon, trace, block = meanBlocks(torch.stack((recon, trace, block), 1), *groups).unbind()
+            total = recon + self.traceWeight * trace + self.blockWeight * block
+        else:
+            total = recon = meanBlocks(recon, *groups)
+            trace = block = recon.new_zeros(())
+        parts = dict(loss=total, reconLoss=recon, traceLoss=trace, blockLoss=block)
+        return (parts, raw.detach()) if returnRaw else parts
 
     @torch.no_grad()
     def metrics(self, prediction, target, *, paired=None):
-        raw = self.projectRaw(prediction, target)
+        q = prediction["qPrediction"] if isinstance(prediction, dict) else prediction
+        return self.rawMetrics(self.projectRaw(q, target), target, paired=paired)
+
+    @torch.no_grad()
+    def rawMetrics(self, raw, target, *, paired=None):
         errors = (raw - target["hamiltonian"]).abs()
         selected = target["hiddenMask"][:, None, None] & target["support"]
         result = {"rawMae": errors[selected].mean().item(),

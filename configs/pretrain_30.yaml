@@ -7,11 +7,8 @@ data:
   statisticsMaskRatio: 0.30
   sourceRoot: /mnt/hamData/Materials_HAM_SOC_DATABASE
   cacheRoot: /srv/cache/wzy/HAM_SOC_DATABASE/pretrain
-  manifestPath: runs/dataPreparation/manifest.json
-  statisticsPath: runs/dataPreparation/statistics_scalar_HtoH.json
-  trainCount: 13600
-  validationCount: 1690
-  testCount: 1690
+  manifestPath: runs/dataPreparationStratified/manifest.json
+  statisticsPath: runs/dataPreparationStratified/statistics_scalar_HtoH.json
 logging:
   mode: offline
 training:

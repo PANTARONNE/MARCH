@@ -4,6 +4,7 @@ from torch import nn
 from e3nn import o3
 from march.codec import SocCodec
 from march.heads import ReconstructionHead
+from march.training.configuration import lossWeights
 from .inputEncoder import GeometryInputEncoder, InputEncoder
 from .backbone import NextHamBackbone
 
@@ -43,6 +44,7 @@ class ReconstructionModel(nn.Module):
     def __init__(self, config=None):
         super().__init__()
         config = config or {}
+        traceWeight, _ = lossWeights(config.get("loss", {}))
         config = config.get("model", config)
         self.inputMode = config.get("inputMode", "hAndS")
         if self.inputMode not in ("hAndS", "sOnly", "structureOnly"):
@@ -57,15 +59,21 @@ class ReconstructionModel(nn.Module):
         self.outputIrreps = codec.irreps
         self.inputEncoder = InputEncoder(
             self.outputIrreps, self.hiddenIrreps, config.get("fullMultiplicity", 1 if smoke else 2))
+        traceInvariant = config.get("traceInvariant", 64 if smoke else 256)
         self.backbone = NextHamBackbone(
             self.hiddenIrreps, numLayers=config.get("layers", config.get("numLayers", 4)),
             numHeads=config.get("attentionHeads", config.get("numHeads", 4)), radialBasis=config.get("radialBasis", 64),
             radialMaximum=config.get("radialMaximum", 10.0),
-            traceInvariant=config.get("traceInvariant", 64 if smoke else 256),
+            traceInvariant=traceInvariant,
             traceHidden=config.get("traceHidden", 256 if smoke else 1024))
         self.contextMerge = o3.Linear(self.hiddenIrreps + self.hiddenIrreps + self.hiddenIrreps, self.hiddenIrreps)
         self.head = ReconstructionHead(
             self.hiddenIrreps, self.outputIrreps, config.get("headMultiplicity", 1 if smoke else 2))
+        self.traceHead = None
+        if traceWeight > 0:
+            # Keep all baseline initializations, including the StoH input swap, identical.
+            with torch.random.fork_rng(devices=[]):
+                self.traceHead = nn.Linear(traceInvariant, 1)
         # Swap only after building every shared layer, preserving the original
         # initialization RNG sequence for paired runs and old H/S checkpoints.
         if self.inputMode == "structureOnly":
@@ -98,22 +106,25 @@ class ReconstructionModel(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, local_metadata, *args, **kwargs)
 
     @torch.enable_grad()
-    def encode(self, modelInput):
+    def encode(self, modelInput, *, returnInvariant=False):
         unexpected = set(modelInput) - self.allowedInputs
         missing = self.allowedInputs - set(modelInput)
         if unexpected or missing:
             raise ValueError(f"Model input isolation failed; unexpected={unexpected}, missing={missing}")
         edgeSh = self.backbone.geometricFeatures(modelInput["edgeVec"])
         nodeFeatures, edgeFeatures = self.inputEncoder(modelInput, edgeSh)
-        return self.backbone(nodeFeatures, edgeFeatures, modelInput, edgeSh)
+        return self.backbone(nodeFeatures, edgeFeatures, modelInput, edgeSh, returnInvariant=returnInvariant)
 
     @torch.enable_grad()
     def forward(self, modelInput, returnFeatures=False):
-        nodeFeatures, edgeFeatures = self.encode(modelInput)
+        features = self.encode(modelInput, returnInvariant=self.traceHead is not None)
+        nodeFeatures, edgeFeatures = features[:2]
         source, target = modelInput["edgeIndex"]
         predictionFeatures = edgeFeatures + self.contextMerge(
             torch.cat((edgeFeatures, nodeFeatures[source], nodeFeatures[target]), dim=-1))
         output = {"qPrediction": self.head(predictionFeatures)}
+        if self.traceHead is not None:
+            output["tracePrediction"] = self.traceHead(features[2]).squeeze(-1)
         # DDP discovers unused parameters through returned tensors. Returning
         # unused final node features would hide those parameters from its scan.
         if returnFeatures:

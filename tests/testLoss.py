@@ -105,3 +105,20 @@ def testIrrepDimensionNormalization():
                             torch.tensor([0]), torch.tensor([True]))
     assert loss == 4.
 
+
+def testAuxiliaryComplexNormAndRotation(codec):
+    from e3nn import o3
+
+    target = makeTarget(codec)
+    target["hGlobal"] = 2.
+    objective = ReconstructionLoss(codec, {"traceWeight": .1, "blockWeight": .1})
+    raw = torch.randn(54, 54, dtype=torch.complex64)
+    truth = torch.stack([raw, raw.mH])
+    output = dict(qPrediction=torch.zeros_like(target["qTarget"]), tracePrediction=torch.zeros(2))
+    energy = raw.abs().square().mean() / 4
+    for matrix in (truth, codec.rotate(truth, o3.rand_matrix()), codec.rotate(truth, -torch.eye(3))):
+        target.update(hamiltonian=matrix, qTarget=codec.encode(matrix))
+        parts = objective.components(output, target)
+        torch.testing.assert_close(parts["traceLoss"], energy.log1p(), atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(parts["blockLoss"], energy.sqrt(), atol=2e-5, rtol=2e-5)
+

@@ -407,7 +407,7 @@ def prepareSample(sample, codec, statistics, seed=2026, epoch=0, maskRatio=.3, i
     target = {key: sample[key].to(device) for key in (
         "support", "reverseIndex", "duplicateGroup", "lossOrbit", "onsiteMask")}
     target.update(materialId=sample["materialId"], hamiltonian=centered,
-                  qTarget=qTarget, qScale=qScale, scaleIrrep=scaleIrrep,
+                  qTarget=qTarget, qScale=qScale, scaleIrrep=scaleIrrep, hGlobal=statistics["h"]["global"],
                   validIrreps=codec.validIrreps(target["support"]),
                   hiddenMask=selected, reference=reference.to(device),
                   actualMaskRatio=actualMaskRatio)

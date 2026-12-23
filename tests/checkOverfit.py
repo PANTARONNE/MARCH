@@ -39,9 +39,10 @@ def main():
                         representation=config["model"]["representation"])
     started = time.monotonic()
     codec = SocCodec(device="cuda", representation=config["model"]["representation"])
-    model = ReconstructionModel(dict(config["model"], preset="smoke")).cuda().train()
+    config["model"]["preset"] = "smoke"
+    model = ReconstructionModel(config).cuda().train()
     optimizer = createOptimizer(model, config["optimizer"])
-    lossFunction = ReconstructionLoss(codec)
+    lossFunction = ReconstructionLoss(codec, config.get("loss"))
     # Prepare once so both modes have fixed inputs and supervision.
     modelInput, target = prepareSample(sample, codec, statistics,
         seed=int(config["seed"]), epoch=0, maskRatio=float(config["data"]["maskRatio"]), inputMode=model.inputMode)
@@ -51,8 +52,9 @@ def main():
     torch.cuda.reset_peak_memory_stats()
     for step in range(args.steps):
         optimizer.zero_grad(set_to_none=True)
-        prediction = model(modelInput)["qPrediction"]
-        loss = lossFunction(prediction, target)
+        prediction = model(modelInput)
+        parts = lossFunction.components(prediction, target)
+        loss = parts["loss"]
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Nonfinite loss at step {step}")
         losses.append(float(loss.detach()))
@@ -64,10 +66,11 @@ def main():
         optimizer.step()
         if not torch.equal(target["hiddenMask"], frozenMask):
             raise AssertionError("Mask changed during fixed-sample optimization")
-        print(json.dumps({"step": step, "loss": losses[-1], "gradientNorm": gradientNorms[-1]}), flush=True)
-        del prediction, loss
+        print(json.dumps({"step": step, **{k: float(parts[k].detach()) for k in lossFunction.logKeys},
+                          "gradientNorm": gradientNorms[-1]}), flush=True)
+        del prediction, loss, parts
     optimizer.zero_grad(set_to_none=True)
-    finalLoss = lossFunction(model(modelInput)["qPrediction"], target)
+    finalLoss = lossFunction(model(modelInput), target)
     if not torch.isfinite(finalLoss):
         raise FloatingPointError("Nonfinite final loss")
     losses.append(float(finalLoss.detach()))

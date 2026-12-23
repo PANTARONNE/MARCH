@@ -41,15 +41,16 @@ def main():
                         representation=config["model"]["representation"])
     started = time.monotonic()
     codec = SocCodec(device="cuda", representation=config["model"]["representation"])
-    modelConfig = dict(config["model"], preset=args.preset)
-    model = ReconstructionModel(modelConfig).cuda().train()
+    config["model"]["preset"] = args.preset
+    model = ReconstructionModel(config).cuda().train()
     optimizer = createOptimizer(model, config["optimizer"])
     modelInput, target = prepareSample(sample, codec, statistics,
         seed=config["seed"], epoch=0, maskRatio=config["data"]["maskRatio"], inputMode=model.inputMode)
     torch.cuda.reset_peak_memory_stats()
-    prediction = model(modelInput)["qPrediction"]
-    lossFunction = ReconstructionLoss(codec)
-    loss = lossFunction(prediction, target)
+    prediction = model(modelInput)
+    lossFunction = ReconstructionLoss(codec, config.get("loss"))
+    parts = lossFunction.components(prediction, target)
+    loss = parts["loss"]
     loss.backward()
     if not torch.isfinite(loss):
         raise FloatingPointError("Loss is nonfinite")
@@ -66,7 +67,8 @@ def main():
         "nodes": len(sample["atomicNumbers"]), "edges": sample["edgeIndex"].shape[1],
         "allSavedValidBlocksUsed": True, "hiddenWidth": model.hiddenIrreps.dim,
         "outputDimension": model.outputIrreps.dim,
-        "loss": float(loss.detach()), "actualMaskRatio": target["actualMaskRatio"],
+        **{key: float(parts[key].detach()) for key in lossFunction.logKeys},
+        "actualMaskRatio": target["actualMaskRatio"],
         "finiteGradients": True, "finalNodeGradientL1": finalNodeGradient,
         "peakMemoryMiB": torch.cuda.max_memory_allocated() / 2 ** 20,
         "seconds": time.monotonic() - started, "device": torch.cuda.get_device_name(),

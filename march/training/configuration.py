@@ -3,8 +3,22 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import yaml
+
+
+def lossWeights(options):
+    """Missing loss settings preserve the original reconstruction-only experiment."""
+    if not isinstance(options, dict):
+        raise ValueError("loss must be a mapping")
+    weights = []
+    for name in ("traceWeight", "blockWeight"):
+        value = options.get(name, 0.)
+        if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"loss.{name} must be a finite nonnegative number")
+        weights.append(float(value))
+    return tuple(weights)
 
 
 def mergeConfig(base, override):
@@ -26,6 +40,7 @@ def loadConfig(path):
     parent = config.pop("extends", None)
     if parent:
         config = mergeConfig(loadConfig(path.parent / parent), config)
+    lossWeights(config.get("loss", {}))
     model = config.get("model")
     if model is not None:
         representation = model.setdefault("representation", "spinScalar")

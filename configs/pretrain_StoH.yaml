@@ -4,7 +4,7 @@ runName: marchPretrainStoH
 outputDir: runs/pretrain_StoH_scalar
 
 data:
-  statisticsPath: runs/dataPreparation/statistics_scalar_StoH.json
+  statisticsPath: runs/dataPreparationStratified/statistics_scalar_StoH.json
 
 model:
   inputMode: structureOnly

@@ -104,7 +104,9 @@ def forwardBatch(model, samples, codec, statistics, seed, epoch, maskRatio, inpu
     edgeCounts = [item["edgeIndex"].shape[1] for item in inputs]
     modelInput = mergeModelInputs(inputs)
     del inputs
-    return model(modelInput)["qPrediction"].split(edgeCounts), targets
+    outputs = model(modelInput)
+    splits = {key: value.split(edgeCounts) for key, value in outputs.items()}
+    return [{key: values[i] for key, values in splits.items()} for i in range(len(samples))], targets
 
 
 def pairedEvaluationTarget(sample, seed, maskRatio, device):
@@ -129,10 +131,10 @@ def evaluate(model, records, codec, statistics, lossFunction, config, context, *
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
     started = time.monotonic()
-    sums = {"loss": 0.0, "actualMaskRatio": 0.0, "rawMae": 0.0}
+    sums = dict.fromkeys(lossFunction.logKeys, 0.)
+    sums.update(actualMaskRatio=0., rawMae=0., onsiteMae=0., offsiteMae=0., onsiteCount=0., offsiteCount=0.)
     if structureOnly:
-        sums.update(onsiteMae=0., offsiteMae=0., onsiteCount=0., offsiteCount=0.,
-                    pairedRawMae=0., pairedActualMaskRatio=0.)
+        sums.update(pairedRawMae=0., pairedActualMaskRatio=0.)
     count = 0
     seed = int(config["data"]["validationMaskSeed"])
     for samples in loader:
@@ -142,37 +144,35 @@ def evaluate(model, records, codec, statistics, lossFunction, config, context, *
         # TraceGrad needs derivatives in the forward pass. Metrics only need values.
         with torch.enable_grad():
             predictions, targets = forwardBatch(model, samples, codec, statistics, seed, 0, ratio, inputMode)
-        predictions = [prediction.detach() for prediction in predictions]
+        predictions = [{key: value.detach() for key, value in p.items()} for p in predictions]
         for prediction, target, sample in zip(predictions, targets, samples):
-            loss = lossFunction(prediction, target)
-            if not torch.isfinite(loss):
+            parts, raw = lossFunction.components(prediction, target, returnRaw=True)
+            if not torch.isfinite(parts["loss"]):
                 raise FloatingPointError(f"Nonfinite {split} loss: {sample['materialId']}")
+            paired = pairedEvaluationTarget(sample, seed, ratio, device) if structureOnly else None
+            metrics = lossFunction.rawMetrics(raw, target, paired=paired)
             if structureOnly:
-                metrics = lossFunction.metrics(prediction, target,
-                    paired=pairedEvaluationTarget(sample, seed, ratio, device))
                 for key in ("pairedRawMae", "pairedActualMaskRatio"):
                     sums[key] += metrics[key]
-                for onsite, name in ((True, "onsite"), (False, "offsite")):
-                    if (sample["onsiteMask"] == onsite).any():
-                        sums[name + "Mae"] += metrics[name + "Mae"]
-                        sums[name + "Count"] += 1
-            else:
-                metrics = lossFunction.metrics(prediction, target)
-            sums["loss"] += float(loss)
+            for onsite, name in ((True, "onsite"), (False, "offsite")):
+                if (target["hiddenMask"] & (target["onsiteMask"] == onsite)).any():
+                    sums[name + "Mae"] += metrics[name + "Mae"]
+                    sums[name + "Count"] += 1
+            for key in lossFunction.logKeys:
+                sums[key] += float(parts[key])
             sums["rawMae"] += metrics["rawMae"]
             sums["actualMaskRatio"] += metrics["actualMaskRatio"]
             count += 1
-        del predictions, targets, prediction, target
+        del predictions, targets, prediction, target, raw, paired
     metrics, count = reduceMetrics(sums, count, context)
+    # Both sums and counts have been divided by the global material count.
+    for name in ("onsite", "offsite"):
+        fraction = metrics.pop(name + "Count")
+        if fraction:
+            metrics[name + "Mae"] /= fraction
+        else:
+            metrics.pop(name + "Mae")
     if structureOnly:
-        # Both sums and counts have been divided by the global material
-        # count. Divide by the fraction containing each type to skip absences.
-        for name in ("onsite", "offsite"):
-            fraction = metrics.pop(name + "Count")
-            if fraction:
-                metrics[name + "Mae"] /= fraction
-            else:
-                metrics.pop(name + "Mae")
         for suffix in ("RawMae", "ActualMaskRatio"):
             metrics[f"paired{100 * ratio:g}{suffix}"] = metrics.pop("paired" + suffix)
     if count != len(records):
@@ -190,15 +190,18 @@ def trainBatch(model, samples, codec, statistics, lossFunction, config, epoch, l
     inputMode = config["model"].get("inputMode", "hAndS")
     predictions, targets = forwardBatch(model, samples, codec, statistics, int(config["seed"]),
                                         epoch, float(config["data"]["maskRatio"]), inputMode)
-    loss = lossFunction(predictions, targets)
+    parts, raws = zip(*(lossFunction.components(p, t, returnRaw=True) for p, t in zip(predictions, targets)))
+    means = {key: torch.stack([part[key] for part in parts]).mean() for key in lossFunction.logKeys}
+    loss = means["loss"]
     if not torch.isfinite(loss):
         raise FloatingPointError(f"Nonfinite training loss: {[s['materialId'] for s in samples]}")
     (loss * lossWeight).backward()
-    sums = {"loss": float(loss.detach()) * len(samples), "rawMae": 0., "actualMaskRatio": 0.}
+    sums = {key: float(value.detach()) * len(samples) for key, value in means.items()}
+    sums.update(rawMae=0., actualMaskRatio=0.)
     if inputMode == "structureOnly":
         sums["supervisedRatio"] = float(len(samples))
-    for predicted, target in zip(predictions, targets):
-        metrics = lossFunction.metrics(predicted.detach(), target)
+    for raw, target in zip(raws, targets):
+        metrics = lossFunction.rawMetrics(raw, target)
         for key in ("rawMae", "actualMaskRatio"):
             sums[key] += metrics[key]
     return sums
@@ -242,7 +245,7 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
         sizes = sharedSizes(trainRecords, config, context, limits, "train") if limits else None
         validationLoader = evaluationLoader(validationRecords, config, context)
         codec = SocCodec(device=context["device"], representation=representation)
-        model = ReconstructionModel(config["model"]).to(context["device"])
+        model = ReconstructionModel(config).to(context["device"])
         optimizer = createOptimizer(model, config["optimizer"])
         scheduler = createScheduler(optimizer, config["scheduler"], config["training"]["epochs"], config["seed"])
         progress = {"epoch": 0, "nextSampleOffset": 0, "globalStep": 0, "bestValidationLoss": math.inf}
@@ -309,7 +312,7 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
                 "trainMaterials": len(trainRecords), "validationMaterials": len(validationRecords),
                 "precision": "float32", "testUsedForSelection": False,
             }, indent=2), encoding="utf-8")
-        lossFunction = ReconstructionLoss(codec)
+        lossFunction = ReconstructionLoss(codec, config.get("loss"))
         accumulation = int(config["training"].get("gradientAccumulation", 1))
         if accumulation < 1:
             raise ValueError("gradientAccumulation must be positive")
@@ -411,9 +414,10 @@ def trainRun(config, resumePath=None, switchToDynamic=False):
                                          loader=validationLoader)
             logger.log({**{f"validation/{key}": value for key, value in validation.items()},
                         "validation/materialCount": count}, progress["globalStep"])
-            improved = validation["loss"] < progress["bestValidationLoss"]
+            selectionLoss = validation.get("reconLoss", validation["loss"])
+            improved = selectionLoss < progress["bestValidationLoss"]
             if improved:
-                progress["bestValidationLoss"] = validation["loss"]
+                progress["bestValidationLoss"] = selectionLoss
             for filename in (["latest.pt", "best.pt"] if improved else ["latest.pt"]):
                 saveCheckpoint(outputDir / filename, model, optimizer, scheduler, dict(progress),
                                config, statistics, manifest, context, logger.runId)

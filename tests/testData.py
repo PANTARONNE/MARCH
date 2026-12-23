@@ -8,7 +8,8 @@ from march.codec import SocCodec
 from march.data.geometry import buildGeometry, verifyLossOrbits, sampleMask, auditSupport
 from march.data.pipeline import (chooseReference, fitStatistics, officialRotate, prepareSample,
                                  loadSample, cacheSample, scaleTensors)
-from march.data.discovery import buildManifest
+from march.data.discovery import buildGroupedManifest, buildManifest
+from march.data.stratification import readPropertyClasses, validatePropertyIds
 
 
 @pytest.fixture(scope="module")
@@ -155,6 +156,61 @@ def testStructureGroupsCannotCrossSplits():
     assert locations["mp-3"] == locations["mp-4"]
     assert locations["mp-1"] != locations["mp-3"]
     assert manifest["actualCounts"] == {"train": 2, "validation": 2, "test": 0}
+
+
+def testStratifiedPreparationReusesMixedStructureGroups(tmp_path):
+    from prepareData import prepareData
+
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    cache = tmp_path / "cache"
+    for index, element in enumerate((1, 1, 2, 3, 4, 5), start=1):
+        materialId = f"mp-{index}"
+        source = sources / f"{materialId}.pth"
+        torch.save(dict(schemaVersion=1, materialId=materialId, sourcePath=str(source),
+                        lattice=torch.eye(3), positions=torch.zeros(1, 3),
+                        atomicNumbers=torch.tensor([element]), audit={}), source)
+    properties = tmp_path / "properties.csv"
+    properties.write_text("material_id,bulk_modulus_vrh,shear_modulus_vrh,e_electronic,e_total\n"
+                          "mp-1,-2,0,,nan\nmp-2,,,2,\nmp-3,,3,0,inf\n"
+                          "mp-4,nan,inf,,\nmp-5,2,,,\nmp-6,,,,\n", encoding="utf-8-sig")
+    classes = readPropertyClasses(properties)
+    assert list(classes.values()) == ["modulusOnly", "dielectricOnly", "both", "neither", "modulusOnly", "neither"]
+    previous = tmp_path / "previous.json"
+    config = {"seed": 2026, "model": {"representation": "fullSOC"}, "data": {
+        "sourceRoot": str(sources), "cacheRoot": str(cache), "manifestPath": str(previous),
+        "trainCount": 4, "validationCount": 1, "testCount": 1,
+    }}
+    prepareData(config)
+    previousBytes = previous.read_bytes()
+    destination = tmp_path / "stratified.json"
+    config["data"].update(manifestPath=str(destination), propertiesPath=str(properties))
+    rebuilt = prepareData(config)
+    cacheTimes = {path: path.stat().st_mtime_ns for path in cache.iterdir()}
+    manifest = prepareData(config, resplitFrom=previous)
+    assert manifest == rebuilt == prepareData(config, resplitFrom=previous)
+    assert previous.read_bytes() == previousBytes
+    assert {path: path.stat().st_mtime_ns for path in cache.iterdir()} == cacheTimes
+    assert manifest["actualCounts"] == {"train": 4, "validation": 1, "test": 1}
+    train = {record["materialId"]: record for record in manifest["train"]}
+    assert train["mp-1"]["groupId"] == train["mp-2"]["groupId"]
+    for split, count in manifest["actualCounts"].items():
+        assert sum(manifest["propertyCategoryCounts"][split].values()) == count
+        assert all(record["propertyCategory"] == classes[record["materialId"]] for record in manifest[split])
+
+    with properties.open("a", encoding="utf-8") as handle:
+        handle.write("mp-1,,,,\n")
+    with pytest.raises(ValueError, match="duplicate material_id mp-1"):
+        readPropertyClasses(properties)
+    with pytest.raises(ValueError, match=r"duplicate IDs.*mp-1.*missing CSV materials.*mp-6.*IDs absent from CSV.*mp-7"):
+        validatePropertyIds([*list(classes)[:-1], "mp-1", "mp-7"], classes, "Source pool")
+
+
+def testStratifiedGroupsRejectInfeasibleExactCounts():
+    group = [{"materialId": "mp-1"}, {"materialId": "mp-2"}]
+    counts = {"train": 1, "validation": 1, "test": 0}
+    with pytest.raises(ValueError, match="whole structure groups to exact split sizes"):
+        buildGroupedManifest([group], counts, 2026, {"mp-1": "both", "mp-2": "neither"})
 
 
 def testCompactRoundTrip(tmp_path):

@@ -37,7 +37,7 @@ def testMatchedInitializationAndTrainingPlan():
     baseline = loadConfig("configs/pretrain_30.yaml")
     structure = loadConfig("configs/pretrain_StoH.yaml")
     assert structure["model"] == dict(baseline["model"], inputMode=mode)
-    assert structure["data"] == dict(baseline["data"], statisticsPath="runs/dataPreparation/statistics_scalar_StoH.json")
+    assert structure["data"] == dict(baseline["data"], statisticsPath="runs/dataPreparationStratified/statistics_scalar_StoH.json")
     assert structure["outputDir"] != baseline["outputDir"]
     for key in ("optimizer", "scheduler", "training", "seed", "logging"):
         assert structure[key] == baseline[key]

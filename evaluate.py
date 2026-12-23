@@ -34,11 +34,12 @@ def main():
         records = manifest[args.split]
         if not records:
             raise ValueError(f"No records in {args.split} split")
-        model = ReconstructionModel(checkpoint["config"]["model"]).to(context["device"])
+        model = ReconstructionModel(checkpoint["config"]).to(context["device"])
         model.load_state_dict(checkpoint["model"])
         codec = SocCodec(device=context["device"], representation=model.representation)
         metrics, count = evaluate(model, records, codec, checkpoint["statistics"],
-                                  ReconstructionLoss(codec), config, context, split=args.split)
+                                  ReconstructionLoss(codec, checkpoint["config"].get("loss")),
+                                  config, context, split=args.split)
         if context["rank"] == 0:
             result = {"split": args.split, "materials": count, **metrics}
             text = json.dumps(result, indent=2)

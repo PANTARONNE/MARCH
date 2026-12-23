@@ -5,5 +5,5 @@ model:
   representation: fullSOC
 data:
   cacheRoot: /srv/cache/wzy/HAM_SOC_DATABASE/pretrain_SOC
-  manifestPath: runs/dataPreparation_SOC/manifest.json
-  statisticsPath: runs/dataPreparation_SOC/statistics_HtoH.json
+  manifestPath: runs/dataPreparationStratified_SOC/manifest.json
+  statisticsPath: runs/dataPreparationStratified_SOC/statistics_HtoH.json

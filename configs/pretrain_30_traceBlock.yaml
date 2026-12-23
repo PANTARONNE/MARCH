@@ -1,0 +1,7 @@
+extends: pretrain_30.yaml
+runName: marchPretrain30TraceBlock
+outputDir: runs/pretrain_30_traceBlock_scalar_stratified
+
+loss:
+  traceWeight: 0.1
+  blockWeight: 0.1

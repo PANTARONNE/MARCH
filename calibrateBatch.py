@@ -59,9 +59,9 @@ def main():
     if args.measure:
         device = torch.device("cuda", 0)
         setSeed(config["seed"])
-        model = ReconstructionModel(config["model"]).to(device).train()
+        model = ReconstructionModel(config).to(device).train()
         codec = SocCodec(device=device, representation=model.representation)
-        criterion = ReconstructionLoss(codec)
+        criterion = ReconstructionLoss(codec, config.get("loss"))
         optimizer = createOptimizer(model, config["optimizer"])
         statistics = readJson(config["data"]["statisticsPath"])
         dataset = RecordDataset(records, model.representation)

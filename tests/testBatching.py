@@ -46,34 +46,42 @@ class ToyModel(torch.nn.Module):
     def __init__(self, config):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.tensor([0.75]))
+        self.trace = config.get("loss", {}).get("traceWeight", 0) > 0
 
     def forward(self, inputs):
-        return {"qPrediction": self.weight * inputs["value"]}
+        value = self.weight * inputs["value"]
+        result = {"qPrediction": value[:, None]}
+        if self.trace:
+            result["tracePrediction"] = value
+        return result
 
 
-class ToyLoss(torch.nn.Module):
-    def __init__(self, codec):
-        super().__init__()
+class ToyCodec:
+    """Use the real loss and metrics on one scalar coefficient per edge."""
+    coefficientToIrrep = torch.tensor([0])
+    irrepDimensions = torch.tensor([1])
 
-    def forward(self, predictions, targets):
-        if isinstance(targets, tuple):
-            return torch.stack([self(p, t) for p, t in zip(predictions, targets)]).mean()
-        return (predictions - targets).square().mean()
+    def decode(self, prediction):
+        return prediction.unsqueeze(-1)
 
-    def metrics(self, prediction, target):
-        return {"rawMae": (prediction - target).abs().mean().item(), "actualMaskRatio": 0.5}
+    def encode(self, raw):
+        return raw.squeeze(-1)
 
 
 def toyInput(sample, *args, **kwargs):
     n = sample["edgeIndex"].shape[1]
+    hidden = torch.ones(n, dtype=torch.bool)
+    target = dict(hamiltonian=sample["target"].expand(n, 1, 1), qTarget=sample["target"].expand(n, 1),
+                  support=hidden[:, None, None], validIrreps=hidden[:, None], qScale=torch.ones(n, 1),
+                  duplicateGroup=torch.arange(n), reverseIndex=torch.arange(n), lossOrbit=torch.arange(n),
+                  hiddenMask=hidden, actualMaskRatio=1., onsiteMask=torch.arange(n) == 0, hGlobal=1.)
     return {**{k: sample[k] for k in ("edgeIndex", "atomicNumbers")},
-            "value": torch.ones(n), "hiddenMask": torch.ones(n, dtype=torch.bool)}, sample["target"]
+            "value": torch.ones(n), "hiddenMask": hidden}, target
 
 
 def patchToyModel(monkeypatch):
     monkeypatch.setattr(trainer, "ReconstructionModel", ToyModel)
-    monkeypatch.setattr(trainer, "SocCodec", lambda **kwargs: None)
-    monkeypatch.setattr(trainer, "ReconstructionLoss", ToyLoss)
+    monkeypatch.setattr(trainer, "SocCodec", lambda **kwargs: ToyCodec())
     monkeypatch.setattr(trainer, "prepareSample", toyInput)
 
 
@@ -132,7 +140,7 @@ def testEvaluationBatches(tmp_path, monkeypatch):
         torch.save(sample, record["cachePath"])
     context = {"device": torch.device("cpu"), "rank": 0, "worldSize": 1}
     model = ToyModel({})
-    args = model, records, None, {}, ToyLoss(None), config, context
+    args = model, records, None, {}, trainer.ReconstructionLoss(ToyCodec()), config, context
     fixed, count = trainer.evaluate(*args)
     assert count == len(records)
     config["training"].update(maxAtomsPerDevice=6, maxEdgesPerDevice=8)
@@ -146,8 +154,30 @@ def testEvaluationBatches(tmp_path, monkeypatch):
     assert len(json.loads((tmp_path / "custom.json").read_text())["sizes"]) == 1
     actual, count = trainer.evaluate(*args, loader=loader, split="test")
     assert count == len(records)
-    for key in ("loss", "rawMae", "actualMaskRatio"):
+    for key in ("loss", "rawMae", "actualMaskRatio", "onsiteMae", "offsiteMae"):
         assert actual[key] == pytest.approx(fixed[key], abs=1e-7)
+    assert actual["offsiteMae"] == pytest.approx(
+        sum(abs(.75 - i / 2) for i in range(15) if i % 5) / 12)
+
+
+def testAuxiliaryLogSelectionAndResume(tmp_path, monkeypatch):
+    patchToyModel(monkeypatch)
+    config = toyRun(tmp_path, 6)
+    config.update(outputDir=str(tmp_path / "aux"), loss=dict(traceWeight=.1, blockWeight=.2))
+    config["training"]["maxOptimizerSteps"] = 1
+    trainer.trainRun(config)
+    config["training"]["maxOptimizerSteps"] = 2
+    state = trainer.trainRun(config, tmp_path / "aux/latest.pt")
+    rows = [json.loads(row) for row in (tmp_path / "aux/metrics.jsonl").read_text().splitlines()]
+    assert state["globalStep"] == 2
+    assert state["bestValidationLoss"] == min(r["validation/reconLoss"] for r in rows if "validation/loss" in r)
+    for row in rows:
+        prefix = "train/" if "train/loss" in row else "validation/"
+        expected = row[prefix + "reconLoss"] + .1 * row[prefix + "traceLoss"] + .2 * row[prefix + "blockLoss"]
+        assert row[prefix + "loss"] == pytest.approx(expected)
+    config["loss"]["blockWeight"] = .3
+    with pytest.raises(ValueError, match="training semantics differ"):
+        trainer.trainRun(config, tmp_path / "aux/latest.pt")
 
 
 def checkRank(rank, rendezvous, world, config):
@@ -171,8 +201,11 @@ def checkRank(rank, rendezvous, world, config):
 
         def compareGradient(optimizer, args, kwargs):
             indices = steps[len(checked)]
-            # Analytic derivative of the global per-material mean squared error.
-            expected = 2 * (model.weight.detach() - torch.tensor(indices).float().mean() / 2)
+            # Compare DDP with an analytic serial per-material objective.
+            truth = torch.tensor(indices).float() / 2
+            weight = model.weight.detach()
+            expected = (2 * (weight - truth) + .1 * (weight - truth.square().log1p()).sign()
+                        + .2 * (weight - truth).sign()).mean().reshape_as(weight)
             torch.testing.assert_close(model.weight.grad, expected)
             checked.append(True)
 
@@ -190,7 +223,12 @@ def checkRank(rank, rendezvous, world, config):
 def testFourRankAccumulation(tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     config = toyRun(tmp_path, 53)
+    config["loss"] = dict(traceWeight=.1, blockWeight=.2)
     config["outputDir"] = str(tmp_path / "fourRanks")
     config["training"].update(maxAtomsPerDevice=4, maxEdgesPerDevice=9, bucketSize=13,
                               epochs=1, maxOptimizerSteps=None)
     mp.spawn(checkRank, args=((tmp_path / "rendezvous").as_uri(), 4, config), nprocs=4)
+    rows = [json.loads(row) for row in (tmp_path / "fourRanks/metrics.jsonl").read_text().splitlines()]
+    assert all("train/traceLoss" in row and "train/blockLoss" in row for row in rows[:-1])
+    assert rows[-1]["validation/materialCount"] == 1
+    assert rows[-1]["validation/onsiteMae"] == pytest.approx(rows[-1]["validation/offsiteMae"])

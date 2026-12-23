@@ -1,0 +1,7 @@
+extends: pretrain_StoH.yaml
+runName: marchPretrainStoHTraceBlock
+outputDir: runs/pretrain_StoH_traceBlock_scalar_stratified
+
+loss:
+  traceWeight: 0.1
+  blockWeight: 0.1

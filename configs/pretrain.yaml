@@ -5,11 +5,12 @@ outputDir: runs/pretrain_scalar
 data:
   sourceRoot: /mnt/y/Materials_HAM_SOC_DATABASE
   cacheRoot: /home/wang_zy/.cache/MARCH/pretrain
-  manifestPath: runs/preparation/manifest.json
-  statisticsPath: runs/preparation/statistics_scalar_HtoH.json
-  trainCount: 13598
-  validationCount: 1700
-  testCount: 1700
+  manifestPath: runs/preparationStratified/manifest.json
+  statisticsPath: runs/preparationStratified/statistics_scalar_HtoH.json
+  propertiesPath: mp_properties.csv
+  trainCount: 13600
+  validationCount: 1690
+  testCount: 1690
   maskRatio: 0.30
   validationMaskSeed: 12026
   excludedMaterialIds:
